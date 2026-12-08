@@ -1,8 +1,92 @@
 // Same person: one owner record, or two owner records with the same normalized
 // name and at least one shared phone. Name alone never matches. Phone alone never matches.
-function normName(name) {
-  return String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+// Normalized names ignore parenthetical details, trailing credentials, and trailing
+// comma-separated role suffixes so the same person can match across records.
+const ROLE_WORDS = [
+  'registered agent',
+  'vice president',
+  'managing member',
+  'administrator',
+  'director',
+  'president',
+  'manager',
+  'officer',
+  'trustee',
+  'member',
+  'secretary',
+  'treasurer',
+  'principal',
+  'chairman',
+  'partner',
+  'owner',
+  'agent',
+  'contact',
+  'chair',
+  'mgr',
+  'ceo',
+  'cfo',
+  'coo',
+  'vp',
+  'ra',
+];
+const ROLE_ALT = ROLE_WORDS.map((word) => word.replace(/ /g, '\\s+')).join('|');
+const ROLE_CHUNK = `(?:${ROLE_ALT})`;
+const ROLE_TAIL = new RegExp(`,\\s*(${ROLE_CHUNK}(?:\\s*[/,]\\s*${ROLE_CHUNK})*)\\s*$`, 'i');
+const CRED_TAIL = new RegExp(`,\\s*((?:md|do|dds|dmd|phd|dpm|od|rn|np|pa-?c|pa|facs|faap|facp|cpa|esq|dr|doctor)(?:\\s*[/,]\\s*(?:md|do|dds|dmd|phd|dpm|od|rn|np|pa-?c|pa|facs|faap|facp|cpa|esq|dr|doctor))*)\\s*$`, 'i');
+const ENTITY_RE = /\b(?:llc|inc|incorporated|corp|corporation|ltd|limited|llp|lllp|pllc|pc|company|holdings|properties|partners|partnership|trust|association|foundation|plc|lp)\b/;
+const CRED_UPPER = new Set(['MD', 'DO', 'DDS', 'DMD', 'PHD', 'DPM', 'OD', 'RN', 'NP', 'PAC', 'PA', 'FACS', 'FAAP', 'FACP', 'CPA', 'ESQ', 'DR', 'DOCTOR']);
+
+function punctNorm(value) {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
+function stripParens(value) {
+  let text = String(value || '');
+  let prev;
+  do {
+    prev = text;
+    text = text.replace(/\([^()]*\)/g, ' ');
+  } while (text !== prev);
+  return text.replace(/[()]/g, ' ');
+}
+function isEntityName(name) {
+  return ENTITY_RE.test(punctNorm(stripParens(name)));
+}
+function looksLikeCredential(raw) {
+  const compact = String(raw || '').replace(/[.\-]/g, '');
+  const upper = compact.toUpperCase();
+  if (!CRED_UPPER.has(upper)) return false;
+  // Keep ordinary last names like "Do" or "Pa"; only strip clear credentials (MD, D.O., PA, Dr.).
+  if (upper === 'DO' || upper === 'PA' || upper === 'DR') {
+    const letters = String(raw || '').replace(/[^A-Za-z]/g, '');
+    return /[.]/.test(raw) || letters === letters.toUpperCase();
+  }
+  return true;
+}
+function squeezeDottedCreds(value) {
+  return String(value || '')
+    .replace(/\bp\.?\s*h\.?\s*d\.?\b/gi, 'phd')
+    .replace(/\bd\.?\s*d\.?\s*s\.?\b/gi, 'dds')
+    .replace(/\bd\.?\s*m\.?\s*d\.?\b/gi, 'dmd')
+    .replace(/\bd\.?\s*p\.?\s*m\.?\b/gi, 'dpm')
+    .replace(/\bf\.?\s*a\.?\s*c\.?\s*[sp]\.?\b/gi, (m) => /p$/i.test(m.replace(/\./g, '')) ? 'facp' : 'facs')
+    .replace(/\bf\.?\s*a\.?\s*a\.?\s*p\.?\b/gi, 'faap')
+    .replace(/\bm\.?\s*d\.?\b/gi, 'md');
+}
+function normName(name) {
+  let text = squeezeDottedCreds(stripParens(name));
+  if (!punctNorm(text)) return '';
+  if (isEntityName(text)) return punctNorm(text);
+  let prev;
+  do {
+    prev = text;
+    text = text.replace(ROLE_TAIL, '').replace(CRED_TAIL, '').trim();
+  } while (text !== prev);
+  const rawTokens = text.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  while (rawTokens.length > 1 && looksLikeCredential(rawTokens[rawTokens.length - 1])) rawTokens.pop();
+  // Jr / Sr / II / III / IV stay in the key so generations do not collapse.
+  return punctNorm(rawTokens.join(' '));
+}
+
 function phoneKeys(owner) {
   const out = new Set();
   if (!owner) return out;
@@ -177,11 +261,19 @@ async function loadPeople(db) {
   cache = { at: now, owners, links, keyOf: personIndex(owners) };
   return cache;
 }
-const NAME_SQL = `btrim(regexp_replace(regexp_replace(lower(coalesce(name,'')), '[^a-z0-9]+', ' ', 'g'), '\\s+', ' ', 'g'))`;
+// Core SQL form used to find candidate owners on a property page. It only strips
+// parentheses and punctuation so the query is broader than JS normName; samePerson /
+// personIndex still require an exact normalized name and a shared phone.
+const NAME_SQL = `btrim(regexp_replace(regexp_replace(regexp_replace(regexp_replace(lower(coalesce(name,'')), '\\([^)]*\\)', ' ', 'g'), '\\([^)]*\\)', ' ', 'g'), '[^a-z0-9]+', ' ', 'g'), '\\s+', ' ', 'g'))`;
 async function loadRelated(db, ownersOnProperty) {
   const names = [...new Set((ownersOnProperty || []).map((owner) => normName(owner.name)).filter(Boolean))];
   const owners = names.length
-    ? await db.query(`SELECT id, name, entity, phone1, phone2, phone3, phone4, phone5 FROM owners WHERE ${NAME_SQL} = ANY($1::text[])`, [names])
+    ? await db.query(
+        `SELECT id, name, entity, phone1, phone2, phone3, phone4, phone5 FROM owners
+         WHERE ${NAME_SQL} = ANY($1::text[])
+            OR ${NAME_SQL} LIKE ANY(SELECT core || ' %' FROM unnest($1::text[]) AS core)`,
+        [names]
+      )
     : (ownersOnProperty || []).map((owner) => ({ ...owner }));
   const ids = [...new Set(owners.map((owner) => Number(owner.id)).filter(Boolean))];
   const links = ids.length
@@ -191,6 +283,7 @@ async function loadRelated(db, ownersOnProperty) {
     : [];
   return { owners, links, keyOf: personIndex(owners) };
 }
+
 module.exports = {
-  normName, phoneKeys, samePerson, personIndex, collapseByOwner, collapseProperties, alsoApplies, checkedAlso, loadPeople, loadRelated, invalidate, CACHE_MS,
+  normName, phoneKeys, samePerson, personIndex, collapseByOwner, collapseProperties, alsoApplies, checkedAlso, loadPeople, loadRelated, invalidate, CACHE_MS, isEntityName, NAME_SQL,
 };

@@ -3,7 +3,6 @@
 Private CRM for prospecting owners of physician-owned medical office buildings.
 Properties are organized by state and tenant group, with owner contacts, call logging,
 callbacks, search, filters, editing, CSV export, sale comps, and lease comps.
-Logging a call records the number dialed (one of the selected owner's phones, or a number typed under Other). Older calls keep a blank number. Notes are unchanged, and the daily call count still counts each logged call once.
 
 **Stack:** Node.js + Express (server-rendered HTML) + PostgreSQL.
 Locally it can use embedded Postgres (PGlite under `data/pgdata`).

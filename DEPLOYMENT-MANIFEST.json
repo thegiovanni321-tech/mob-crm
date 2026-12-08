@@ -1,0 +1,12 @@
+{
+  "purpose": "Records opened from the search bar always have clickable Previous/Next. PR 1 was not merged.",
+  "baseTree": "7c893be9 / mob-crm-delete-keep-filter",
+  "tests": "npm test: 111 passing (110 prior + 1 new; delete-filter-keep search case updated to the state fallback).",
+  "fixed": [
+    "A search with one match (an exact address lookup), or a record not among the search matches, had no neighbors, so both arrows rendered as disabled spans ('1 of 1'). Now Previous/Next walk that property's state list in the /states/XX default order, with state + from=state on the arrow links.",
+    "The page keeps q in its forms, so logging a call or attempt and the reload resolve the same fallback.",
+    "Delete-next from a one-match search uses the same state-list fallback; multi-result searches keep walking the search order with q."
+  ],
+  "schema": "No new tables or columns.",
+  "createdAt": "2026-11-30T15:55:00-05:00"
+}

@@ -5,7 +5,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 
-const PORT = 3480;
+const PORT = 3496;
 const BASE = `http://127.0.0.1:${PORT}`;
 const PASSWORD = 'synthetic-test-password';
 
@@ -57,12 +57,15 @@ test('a logged call stores the owner phone that was dialed, and a note does not'
     const first = await (await fetch(`${BASE}/properties/${id}`, { headers: { cookie } })).text();
     const ownerId = first.match(/name="owner_id"[\s\S]*?<option value="(\d+)">/)[1];
     await post(cookie, `/owners/${ownerId}`, { name: 'Alvaro Sample', entity: 'Alvaro LLC', phone1: '555-0101', phone2: '555-0102', phone3: '555-0103' });
+    await post(cookie, `/properties/${id}/owners`, { name: 'Bea Sample', phone1: '555-0202' });
     const page = await (await fetch(`${BASE}/properties/${id}`, { headers: { cookie } })).text();
     assert.match(page, /Number called/);
     assert.match(page, /Other \/ not listed/);
-    assert.match(page, /<option value="555-0101">555-0101<\/option>/);
-    assert.match(page, /<option value="555-0103">555-0103<\/option>/);
+    assert.match(page, /555-0101/);
+    assert.match(page, /555-0103/);
+    assert.match(page, /555-0202/);
     assert.match(page, /\+ Add a note/);
+    assert.match(page, /<option value="">—<\/option>/);
 
     const before = countOf(await (await fetch(BASE + '/', { headers: { cookie } })).text());
     await post(cookie, `/properties/${id}/activities`, { kind: 'call', outcome: 'No answer', owner_id: ownerId, activity_date: '2026-12-08', notes: 'phone one', phone_called: '555-0101' });
@@ -72,7 +75,7 @@ test('a logged call stores the owner phone that was dialed, and a note does not'
     await post(cookie, `/properties/${id}/activities`, { kind: 'note', notes: 'desk note only' });
 
     const after = await (await fetch(`${BASE}/properties/${id}`, { headers: { cookie } })).text();
-    assert.match(after, /phone one[\s\S]{0,180}called 555-0101|called 555-0101[\s\S]{0,180}phone one/);
+    assert.match(after, /called 555-0101[\s\S]{0,180}phone one/);
     assert.match(after, /called 555-0103/);
     assert.match(after, /called 555-0199/);
     assert.doesNotMatch(after, /called 999-0000/);

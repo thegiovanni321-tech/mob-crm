@@ -42,4 +42,30 @@ function recordAfterDelete(walk) {
   return walk.next || walk.prev || null;
 }
 
-module.exports = { LIST_KEYS, SORT_SQL, sortSql, listFromQuery, neighborsOf, recordAfterDelete };
+// Where to go after deleting property `id`. Uses the same list the record page walked:
+// ordered lists (Callbacks, Leads, Listings, Buyer, Buyer Need) by their own ranking, every other
+// list (Properties filters, a State page, search, tenant, owner) by the filter + sort in `list`.
+// It keeps every filter, sort and return key, and falls back to the filtered list (never the full list).
+async function deleteTarget({ id, list, ret, ordered, orderedRows, filteredWalk, Return, qs }) {
+  if (ordered) {
+    const walk = Return.neighborsInCallbackList(await orderedRows(), id, ret.cb_at);
+    const target = recordAfterDelete(walk);
+    if (!target) {
+      const back = Return.backTarget(list, { ...ret, cb_at: null }, null);
+      return back ? back.href : Return.listUrl({ ...ret, cb_at: null }, null);
+    }
+    const at = walk.next && Number(target.id) === Number(walk.next.id) ? walk.index : Math.max(0, walk.index - 1);
+    return `/properties/${target.id}${qs({ ...list, ...Return.returnQuery({ ...ret, cb_at: at }) })}`;
+  }
+  const walk = await filteredWalk();
+  const target = recordAfterDelete(walk);
+  if (target) {
+    const keep = ret ? Return.returnQuery({ ...ret, cb_at: null }) : {};
+    if (keep.ret && Number(keep.ret) === Number(id)) delete keep.ret;
+    return `/properties/${target.id}${qs({ ...list, ...keep })}`;
+  }
+  const back = Return.backTarget(list, ret, null);
+  return back ? back.href : '/properties' + qs(list);
+}
+
+module.exports = { LIST_KEYS, SORT_SQL, sortSql, listFromQuery, neighborsOf, recordAfterDelete, deleteTarget };
