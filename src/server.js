@@ -478,7 +478,7 @@ function ownerCard(o, pid) {
 function activityList(acts, withProp = false, edit = null) {
   const canEdit = edit && edit.propertyId;
   return `<ul class="acts">${acts.map((a) => `<li class="k-${esc(a.kind)}"><div><b>${esc(a.outcome || (a.kind === 'note' ? 'Note' : a.kind === 'lead' ? 'Marked as lead' : a.kind))}</b>
-  <span class="muted small">${a.activity_date ? fmtDate(a.activity_date) : a.kind === 'import' ? 'date not recorded' : ''}${a.owner_name ? ' · ' + esc(a.owner_name) : ''}${a.callback_date ? ' · callback ' + fmtDate(a.callback_date) : ''}</span></div>
+  <span class="muted small">${a.activity_date ? fmtDate(a.activity_date) : a.kind === 'import' ? 'date not recorded' : ''}${a.owner_name ? ' · ' + esc(a.owner_name) : ''}${a.phone_called ? ' · called ' + esc(a.phone_called) : ''}${a.callback_date ? ' · callback ' + fmtDate(a.callback_date) : ''}</span></div>
   ${withProp ? `<div class="small"><a href="/properties/${a.property_id}">${esc(a.address)}, ${esc(a.city || '')} ${esc(a.state || '')}</a></div>` : ''}
   ${a.notes ? `<div class="pre small">${esc(a.notes)}</div>` : ''}
   ${canEdit && a.kind === 'call' ? `<form method="post" action="/properties/${edit.propertyId}/activities/${a.id}/date" class="edit-date">${edit.hidden || ''}<label class="small">Edit date <input type="date" name="activity_date" value="${isoDate(a.activity_date)}" title="Eastern Time date" required></label> <button class="btn ghost small">Save</button></form>` : ''}
@@ -772,13 +772,43 @@ app.get('/properties/:id', wrap(async (req, res) => {
     <label>Outcome<select name="outcome">${OUTCOMES.map((o) => `<option>${o}</option>`).join('')}</select></label>
     <label>Date<input type="date" name="activity_date" value="${today()}" data-call-date="auto" autocomplete="off"></label>
     <label>Contact<select name="owner_id"><option value="">—</option>${p.owners.map((o) => `<option value="${o.id}">${esc(o.name || o.entity)}</option>`).join('')}</select></label>
+    <label>Number called<select name="phone_called"><option value="">—</option><option value="__other">Other / not listed</option></select></label>
+    <label data-phone-other hidden>Other number<input name="phone_called_other" maxlength="40" placeholder="Number you dialed"></label>
     <label>Callback date<input type="date" name="callback_date"></label>
     <label class="wide">Notes<textarea name="notes" rows="3" placeholder="What did they say?"></textarea></label>
     <label class="wide chk"><input type="checkbox" name="clear_cb" value="1"> Clear existing callback</label>
     <label class="wide chk"><input type="checkbox" name="log_comp" value="1"> They shared rent or sale numbers — log a comp next</label>
     ${alsoHtml}
     <div class="wide"><button>Save call</button></div></form>
-   <script>(function () { var form = document.querySelector('form.logcall'); if (!form) return; var sel = form.querySelector('select[name=owner_id]'); function sync() { var id = sel ? sel.value : ''; var hasUnion = !!form.querySelector('[data-also-owner="*"]'); form.querySelectorAll('[data-also-owner]').forEach(function (el) { var key = el.getAttribute('data-also-owner'); var on = id ? key === id : (hasUnion ? key === '*' : true); el.hidden = !on; el.querySelectorAll('input').forEach(function (input) { input.disabled = !on; }); }); } if (sel) sel.addEventListener('change', sync); sync(); })();</script>
+   <script>(function () {
+    var form = document.querySelector('form.logcall'); if (!form) return;
+    var sel = form.querySelector('select[name=owner_id]');
+    var num = form.querySelector('select[name=phone_called]');
+    var other = form.querySelector('[data-phone-other]');
+    var phones = ${JSON.stringify(p.owners.map((o) => ({ id: String(o.id), phones: [o.phone1, o.phone2, o.phone3, o.phone4, o.phone5].filter(Boolean) }))).replace(/</g, '\\u003c')};
+    function fillNumbers(reset) {
+      if (!num) return;
+      var id = sel ? sel.value : '';
+      var list = (phones.find(function (row) { return row.id === id; }) || {}).phones || [];
+      var prev = reset ? '' : num.value;
+      num.innerHTML = '';
+      if (!list.length) { var blank = document.createElement('option'); blank.value = ''; blank.textContent = '—'; num.appendChild(blank); }
+      list.forEach(function (phone, i) { var opt = document.createElement('option'); opt.value = phone; opt.textContent = phone; if (i === 0) opt.selected = true; num.appendChild(opt); });
+      var extra = document.createElement('option'); extra.value = '__other'; extra.textContent = 'Other / not listed'; num.appendChild(extra);
+      if (prev && list.indexOf(prev) >= 0) num.value = prev;
+      if (other) other.hidden = num.value !== '__other';
+    }
+    function sync(resetNumbers) {
+      var id = sel ? sel.value : '';
+      var hasUnion = !!form.querySelector('[data-also-owner="*"]');
+      form.querySelectorAll('[data-also-owner]').forEach(function (el) { var key = el.getAttribute('data-also-owner'); var on = id ? key === id : (hasUnion ? key === '*' : true); el.hidden = !on; el.querySelectorAll('input').forEach(function (input) { input.disabled = !on; }); });
+      fillNumbers(resetNumbers);
+    }
+    if (sel) sel.addEventListener('change', function () { sync(true); });
+    if (num) num.addEventListener('change', function () { if (other) other.hidden = num.value !== '__other'; });
+    if (sel && phones.length === 1 && !sel.value) sel.value = phones[0].id;
+    sync(false);
+  })();</script>
    <details class="box"><summary>+ Add a note</summary><form method="post" action="/properties/${p.id}/activities" class="form">${hidden}<input type="hidden" name="kind" value="note">
     <textarea name="notes" rows="3" required></textarea><button>Save note</button></form></details>
    <h2>Activity</h2>${p.activities.length ? activityList(p.activities, false, { propertyId: p.id, hidden }) : '<p class="muted">No activity yet.</p>'}
@@ -847,6 +877,16 @@ app.post('/properties/:id/unlead', wrap(async (req, res) => {
   res.redirect('/properties/' + id + qs(contextQuery(req.body)));
 }));
 const STATUS_FROM_OUTCOME = { Talked: 'Talked', Interested: 'Interested', 'Not interested': 'Not interested', 'Do not call': 'Do not call' };
+function phoneCalled(body, owner) {
+  const choice = String((body && body.phone_called) || '').trim();
+  if (!choice) return null;
+  if (choice === '__other') {
+    const other = nz(body.phone_called_other);
+    return other ? other.slice(0, 40) : null;
+  }
+  const phones = owner ? [owner.phone1, owner.phone2, owner.phone3, owner.phone4, owner.phone5].filter(Boolean) : [];
+  return phones.includes(choice) ? choice.slice(0, 40) : null;
+}
 function applyCallTouch(t, propertyId, { date, outcome, cb, clear }) {
   const newStatus = STATUS_FROM_OUTCOME[outcome] || null;
   return t.query(`UPDATE properties SET last_contacted = GREATEST(COALESCE(last_contacted, $2::date), $2::date),
@@ -860,15 +900,16 @@ app.post('/properties/:id/activities', wrap(async (req, res) => {
   const outcome = kind === 'call' ? (OUTCOMES.includes(b.outcome) ? b.outcome : 'No answer') : null;
   const date = ndate(b.activity_date) || today(); const cb = kind === 'call' ? ndate(b.callback_date) : null;
   await db.tx(async (t) => {
-    const [act] = await t.query('INSERT INTO activities (property_id, owner_id, kind, outcome, notes, activity_date, callback_date) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id',
-      [id, parseInt(b.owner_id) || null, kind, outcome, nz(b.notes), date, cb]);
+    const ownerId = parseInt(b.owner_id, 10) || null;
+    const [ownerRow] = (kind === 'call' && ownerId) ? await t.query('SELECT id, name, entity, phone1, phone2, phone3, phone4, phone5, notes FROM owners WHERE id=$1', [ownerId]) : [null];
+    const dialed = kind === 'call' ? phoneCalled(b, ownerRow) : null;
+    const [act] = await t.query('INSERT INTO activities (property_id, owner_id, kind, outcome, notes, activity_date, callback_date, phone_called) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id',
+      [id, ownerId, kind, outcome, nz(b.notes), date, cb, dialed]);
     if (kind === 'call') {
       await applyCallTouch(t, id, { date, outcome, cb, clear: b.clear_cb === '1' });
-      const ownerId = parseInt(b.owner_id, 10) || 0;
       const [propRow] = await t.query('SELECT id, address, city, state, notes FROM properties WHERE id=$1', [id]);
       let ownersOnProperty = await t.query(`SELECT o.id, o.name, o.entity, o.phone1, o.phone2, o.phone3, o.phone4, o.phone5, o.notes
         FROM owners o JOIN property_owners po ON po.owner_id=o.id WHERE po.property_id=$1`, [id]);
-      const [ownerRow] = ownerId ? await t.query('SELECT id, name, entity, phone1, phone2, phone3, phone4, phone5, notes FROM owners WHERE id=$1', [ownerId]) : [null];
       const selected = ownerRow ? [ownerRow] : ownersOnProperty;
       const alsoInfo = await alsoForProperty(t, propRow || { id }, selected.length ? selected : ownersOnProperty);
       const wanted = new Set(People.checkedAlso(b));
@@ -883,8 +924,8 @@ app.post('/properties/:id/activities', wrap(async (req, res) => {
       }
       const who = (ownerRow && (ownerRow.name || ownerRow.entity)) || 'the owner';
       for (const prop of targets) {
-        await t.query(`INSERT INTO activities (property_id, owner_id, kind, outcome, notes, activity_date, parent_activity_id)
-          VALUES ($1,$2,'call',$3,$4,$5,$6)`, [prop.id, prop.ownerId || ownerId || null, outcome, `Logged via owner ${who} from property #${id}`, date, act.id]);
+        await t.query(`INSERT INTO activities (property_id, owner_id, kind, outcome, notes, activity_date, parent_activity_id, phone_called)
+          VALUES ($1,$2,'call',$3,$4,$5,$6,$7)`, [prop.id, prop.ownerId || ownerId || null, outcome, `Logged via owner ${who} from property #${id}`, date, act.id, dialed]);
         await applyCallTouch(t, prop.id, { date, outcome, cb: null, clear: false });
       }
     } else await t.query('UPDATE properties SET updated_at=now() WHERE id=$1', [id]);
@@ -1045,11 +1086,18 @@ app.get('/calls', wrap(async (req, res) => {
   const total = series.reduce((a, r) => a + r.n, 0);
   const todayN = typeof res.locals.callsToday === 'number' ? res.locals.callsToday : await Calls.todayCount(db);
   const ranges = [30, 90, 365].map((d) => `<a href="/calls?days=${d}" class="${d === days ? 'on' : ''}">${d} days</a>`).join(' · ');
+  const todayRows = await db.query(`SELECT a.outcome, a.phone_called, a.property_id, p.address FROM (
+    SELECT outcome, phone_called, property_id, id FROM activities
+    WHERE ${Calls.CALL_WHERE} AND ${Calls.CALL_DAY} = (now() AT TIME ZONE '${Calls.TZ}')::date
+    ORDER BY id DESC LIMIT 40) a
+    JOIN properties p ON p.id=a.property_id ORDER BY a.id DESC`);
   res.send(layout('Call activity', `<h1>Call activity</h1>
-  <p class="muted">Every logged call counts, including no-answer and wrong number, from Properties or Callbacks. Notes do not. Days are Eastern Time (${esc(Calls.TZ)}).</p>
+  <p class="muted">Every logged call counts, including no-answer and wrong number, from Properties or Callbacks. Notes do not. Days are Eastern Time (${esc(Calls.TZ)}). The number dialed is shown with each call and is not a separate count.</p>
   <p class="calls-ranges">${ranges}</p>
   <p><b>${esc(Calls.label(todayN))}</b> · <b>${total.toLocaleString('en-US')}</b> in the last ${days} days</p>
   <div class="calls-chart">${Calls.svgChart(series)}</div>
+  <h2>Today</h2>
+  ${todayRows.length ? `<ul class="acts">${todayRows.map((a) => `<li><div><b>${esc(a.outcome || 'Call')}</b> <span class="muted small"><a href="/properties/${a.property_id}">${esc(a.address)}</a>${a.phone_called ? ' · called ' + esc(a.phone_called) : ''}</span></div></li>`).join('')}</ul>` : '<p class="muted">No calls logged today.</p>'}
   <details class="box" style="margin-top:1rem"><summary>Daily totals</summary>
     <div class="tblwrap"><table class="tbl"><thead><tr><th>Date</th><th class="num">Calls</th></tr></thead>
     <tbody>${[...series].reverse().filter((r) => r.n > 0).slice(0, 60).map((r) => `<tr><td>${esc(fmtDate(r.d))}</td><td class="num">${r.n}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">No calls in this range</td></tr>'}</tbody></table></div>
