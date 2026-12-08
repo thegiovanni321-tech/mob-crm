@@ -43,7 +43,6 @@ button.link{background:none;color:var(--acc);padding:0;font-size:inherit}button.
 .phones{display:flex;flex-wrap:wrap;gap:.4rem}.call{background:#e6f4f1;border-radius:8px;padding:.45rem .7rem;font-weight:600;color:#0b6b57}
 .form{display:flex;flex-direction:column;gap:.6rem}.form.grid,.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:.6rem}
 .form label{display:flex;flex-direction:column;font-size:.85rem;color:var(--mut);gap:.2rem}.form .wide{grid-column:1/-1}
-.form label[hidden]{display:none !important}
 .form input,.form select,.form textarea{padding:.5rem .6rem;border:1px solid var(--line);border-radius:8px;font:inherit;color:var(--fg);background:#fff;width:100%}
 .form label.chk{flex-direction:row;align-items:center;gap:.4rem}.form label.chk input{width:auto}
 fieldset{border:1px solid var(--line);border-radius:10px}.logcall{background:#fff;border:1px solid var(--line);border-radius:12px;padding:.8rem}

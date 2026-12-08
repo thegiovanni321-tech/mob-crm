@@ -4,6 +4,7 @@ const fs = require('fs'); const os = require('os'); const path = require('path')
 const multer = require('multer'); const { parse } = require('csv-parse/sync');
 const { esc, layout, fmtDate, isoDate, money, numf, pct, qs, STATE_NAMES } = require('./views');
 const C = require('./comps-core'); const Att = require('./attachments'); const { SOURCES } = require('./feeds');
+const AddressSearch = require('./address-search');
 const Area = require('./area-comps'); const geo = require('./geo/reference'); const paths = require('./paths');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024 } });
 const nz = (v) => { if (v === undefined || v === null) return null; const s = String(v).trim(); return s === '' ? null : s; };
@@ -57,9 +58,16 @@ function where(k, f) {
   if (k === 'lease' && f.forsale === 'yes') w.push('c.for_sale IS TRUE');
   if (k === 'lease' && f.forsale === 'no') w.push('c.for_sale IS NOT TRUE');
   if (f.q) {
-    params.push('%' + f.q + '%'); const i = '$' + params.length;
-    w.push(k === 'sale' ? `(c.address ILIKE ${i} OR c.city ILIKE ${i} OR c.buyer ILIKE ${i} OR c.seller ILIKE ${i} OR c.tenants ILIKE ${i} OR c.notes ILIKE ${i} OR c.source ILIKE ${i} OR c.zip ILIKE ${i} OR t.name ILIKE ${i})`
-      : `(c.address ILIKE ${i} OR c.city ILIKE ${i} OR c.tenant ILIKE ${i} OR c.notes ILIKE ${i} OR c.source ILIKE ${i} OR c.zip ILIKE ${i} OR c.escalations ILIKE ${i} OR t.name ILIKE ${i})`);
+    const parts = AddressSearch.queryParts(f.q);
+    const needles = parts.significant.length ? parts.significant : [f.q];
+    const saleFields = `(c.address ILIKE $I OR c.city ILIKE $I OR c.state ILIKE $I OR c.buyer ILIKE $I OR c.seller ILIKE $I OR c.tenants ILIKE $I OR c.notes ILIKE $I OR c.source ILIKE $I OR c.zip ILIKE $I OR t.name ILIKE $I)`;
+    const leaseFields = `(c.address ILIKE $I OR c.city ILIKE $I OR c.state ILIKE $I OR c.tenant ILIKE $I OR c.notes ILIKE $I OR c.source ILIKE $I OR c.zip ILIKE $I OR c.escalations ILIKE $I OR t.name ILIKE $I)`;
+    const clauses = needles.map((tok) => {
+      params.push('%' + tok + '%');
+      const i = '$' + params.length;
+      return (k === 'sale' ? saleFields : leaseFields).replace(/\$I/g, i);
+    });
+    w.push('(' + clauses.join(' AND ') + ')');
   }
   return { sql: w.length ? ' WHERE ' + w.join(' AND ') : '', params };
 }

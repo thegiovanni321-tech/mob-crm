@@ -37,12 +37,13 @@ test('weekly Crexi import is idempotent and does not create properties', async (
   assert.equal(plan.source, 'Crexi weekly 2026-04-06');
   assert.equal(plan.sales.filter((r) => r.action === 'insert').length, 1);
   assert.equal(plan.sales.find((r) => r.action === 'skip').reason, 'sale date is missing or not a date');
-  assert.equal(plan.listings.find((r) => r.action === 'skip').reason, 'listing URL is required to dedupe');
+  assert.equal(plan.listings.filter((r) => r.action === 'insert').length, 2);
+  assert.ok(plan.listings.some((r) => r.action === 'insert' && r.address === '300 No Url'));
   assert.equal(plan.sales.find((r) => r.action === 'insert').propertyId, prop.id);
   assert.ok(plan.documents.some((d) => d.action === 'unmatched' && d.filename === 'orphan.pdf'));
   const first = await Crexi.applyCrexi(database, plan);
   assert.equal(first.sales, 1);
-  assert.equal(first.listings, 1);
+  assert.equal(first.listings, 2);
   assert.equal(first.documents, 2);
   const [sale] = await database.query('SELECT verified, source, tenant, noi, listing_url, property_id, cap_rate FROM sale_comps');
   assert.equal(sale.verified, false);
@@ -131,4 +132,56 @@ test('for-sale leases and offering memorandums show on the authenticated pages',
   } finally {
     child.kill('SIGTERM');
   }
+});
+
+
+test('month-name sale dates parse, asking-only caps are ignored, and blanks fill on a match', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mob-crexi-fill-'));
+  process.env.DATA_DIR = dir;
+  process.env.DATABASE_URL = '';
+  delete require.cache[require.resolve('../src/db')];
+  const database = await require('../src/db').migrate();
+  await database.query(`INSERT INTO sale_comps (address, city, state, sale_date, price, source, source_key, verified, norm_addr)
+    VALUES ('625 W Southern Ave','Mesa','AZ','2026-11-17',1200000,'Crexi property records 2026-11-19','preexisting:southern',false,'625wsouthernave')`);
+  const rows = Crexi.parseCsv(`address,city,state,zip,sale_price,sale_date,building_sf,cap_rate,noi,listing_broker,crexi_url
+625 W Southern Ave,Mesa,AZ,85210-5030,1200000,"Nov 17, 2026",5157,7.32% (ask 6.78%),87789,Bo Kapelke,https://crexi.example/southern
+`);
+  assert.equal(Crexi.isoDate('Nov 17, 2026'), '2026-11-17');
+  assert.ok(Math.abs(Crexi.capRate('7.32% (ask 6.78%)') - 0.0732) < 0.00001);
+  assert.equal(Crexi.capRate('ask 7.28%'), null);
+  const plan = await Crexi.planCrexi(database, { soldRows: rows, listingRows: [], files: [], week: '2026-11-23' });
+  assert.equal(plan.sales[0].action, 'fill');
+  assert.ok(plan.sales[0].filled.includes('listing_broker'));
+  assert.ok(plan.sales[0].filled.includes('rba'));
+  const result = await Crexi.applyCrexi(database, plan);
+  assert.equal(result.sales, 0);
+  assert.equal(result.salesFilled, 1);
+  const [row] = await database.query("SELECT * FROM sale_comps WHERE norm_addr='625wsouthernave'");
+  assert.equal(row.listing_broker, 'Bo Kapelke');
+  assert.equal(Number(row.rba), 5157);
+  assert.equal(Number(row.price), 1200000);
+  assert.ok(Math.abs(Number(row.cap_rate) - 0.0732) < 0.00001);
+  const again = await Crexi.planCrexi(database, { soldRows: rows, listingRows: [], files: [], week: '2026-11-23' });
+  assert.equal(again.sales[0].action, 'skip');
+});
+
+test('a lease listing without a URL is inserted and does not duplicate on a second plan', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mob-crexi-nourl-'));
+  process.env.DATA_DIR = dir;
+  process.env.DATABASE_URL = '';
+  delete require.cache[require.resolve('../src/db')];
+  const database = await require('../src/db').migrate();
+  const rows = Crexi.parseCsv(`address,city,state,zip,building_sf,asking_rent_psf,for_sale,lease_type
+776 Amboy Ave,Edison,NJ,08837,1800,28,no,Modified Gross
+`);
+  const plan = await Crexi.planCrexi(database, { soldRows: [], listingRows: rows, files: [], week: '2026-11-23' });
+  assert.equal(plan.listings[0].action, 'insert');
+  const first = await Crexi.applyCrexi(database, plan);
+  assert.equal(first.listings, 1);
+  assert.equal(first.forLease, 1);
+  const [row] = await database.query("SELECT * FROM lease_comps");
+  assert.equal(Number(row.rent_psf), 28);
+  assert.equal(row.for_sale, false);
+  const again = await Crexi.planCrexi(database, { soldRows: [], listingRows: rows, files: [], week: '2026-11-23' });
+  assert.equal(again.listings[0].action, 'skip');
 });

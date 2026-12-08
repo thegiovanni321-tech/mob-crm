@@ -59,7 +59,6 @@ CREATE INDEX IF NOT EXISTS idx_prop_state ON properties(state);
 CREATE INDEX IF NOT EXISTS idx_prop_cb ON properties(callback_date);
 CREATE INDEX IF NOT EXISTS idx_act_prop ON activities(property_id);
 ALTER TABLE activities ADD COLUMN IF NOT EXISTS parent_activity_id INT REFERENCES activities(id) ON DELETE CASCADE;
-ALTER TABLE activities ADD COLUMN IF NOT EXISTS phone_called TEXT;
 CREATE INDEX IF NOT EXISTS idx_act_parent ON activities(parent_activity_id);
 CREATE INDEX IF NOT EXISTS idx_act_call_day ON activities(activity_date) WHERE kind = 'call' AND parent_activity_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_po_owner ON property_owners(owner_id);

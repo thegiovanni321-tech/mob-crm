@@ -11,6 +11,12 @@ const Ages = require('./owner-ages');
 const Return = require('./callback-return');
 const People = require('./same-person');
 const Crexi = require('./crexi-weekly');
+const CrexiRecords = require('./crexi-records-import');
+const AnalystLeases = require('./analyst-lease-import');
+const BulkDelete = require('./property-bulk-delete');
+const OwnerRefs = require('./owner-refs');
+const AddressSearch = require('./address-search');
+const PropertyOwnerImport = require('./property-owner-import');
 const TZ = process.env.TZ_NAME || 'America/New_York';
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const plusDays = (d, n) => { const x = new Date(d + 'T12:00:00Z'); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
@@ -101,27 +107,47 @@ const PROP_SELECT = `SELECT p.*, (p.callback_date IS NOT NULL AND p.callback_dat
   (SELECT string_agg(DISTINCT o.entity, ', ') FROM property_owners po JOIN owners o ON o.id=po.owner_id WHERE po.property_id=p.id) AS entities,
   (SELECT string_agg(t.name, ', ' ORDER BY t.name) FROM property_tenants pt JOIN tenants t ON t.id=pt.tenant_id WHERE pt.property_id=p.id) AS tenant_names
   FROM properties p`;
+function searchFieldClause(alias, fields, i) {
+  return fields.map((c) => `${alias}.${c} ILIKE $${i}`).join(' OR ');
+}
+function ownerSearchClause(i, phoneSql) {
+  return `EXISTS (SELECT 1 FROM property_owners po JOIN owners o ON o.id=po.owner_id WHERE po.property_id=p.id AND
+        (o.name ILIKE $${i} OR o.entity ILIKE $${i} OR o.email ILIKE $${i} OR o.mailing_address ILIKE $${i} OR ${phoneSql}))`;
+}
+function tenantSearchClause(i) {
+  return `EXISTS (SELECT 1 FROM property_tenants pt JOIN tenants t ON t.id=pt.tenant_id WHERE pt.property_id=p.id AND t.name ILIKE $${i})`;
+}
 function buildFilter(f) {
   const where = ['$1::date IS NOT NULL']; const params = [today()]; // $1 = today (used by cb filters / cb_due)
   const add = (sql, v) => { params.push(v); where.push(sql.replace(/\?/g, '$' + params.length)); };
-  if (f.state) { if (f.state === 'Unknown') where.push('p.state IS NULL'); else add('p.state = ?', f.state); }
-  if (f.tenant) add('EXISTS (SELECT 1 FROM property_tenants pt WHERE pt.property_id=p.id AND pt.tenant_id = ?::int)', f.tenant);
-  if (f.status) add('p.status = ?', f.status);
-  if (f.cb === 'due') where.push('p.callback_date <= $1::date');
-  if (f.cb === 'week') where.push("p.callback_date <= $1::date + 7");
-  if (f.cb === 'any') where.push('p.callback_date IS NOT NULL');
-  if (f.cb === 'none') where.push('p.callback_date IS NULL');
-  if (f.cb === 'upcoming') where.push("p.callback_date > $1::date AND p.callback_date <= $1::date + 14");
-  if (f.owner) add('EXISTS (SELECT 1 FROM property_owners po WHERE po.property_id=p.id AND po.owner_id = ?::int)', f.owner);
-  if (f.q) {
-    const q = '%' + f.q.trim() + '%'; const digits = f.q.replace(/\D/g, '');
-    params.push(q); const i = params.length;
-    let phone = 'false';
-    if (digits.length >= 4) { params.push('%' + digits + '%'); phone = `regexp_replace(concat_ws(' ',o.phone1,o.phone2,o.phone3,o.phone4,o.phone5),'\\D','','g') LIKE $${params.length}`; }
-    where.push(`(p.address ILIKE $${i} OR p.city ILIKE $${i} OR p.zip ILIKE $${i} OR p.notes ILIKE $${i} OR p.tenancy ILIKE $${i}
-      OR EXISTS (SELECT 1 FROM property_owners po JOIN owners o ON o.id=po.owner_id WHERE po.property_id=p.id AND
-        (o.name ILIKE $${i} OR o.entity ILIKE $${i} OR o.email ILIKE $${i} OR o.mailing_address ILIKE $${i} OR ${phone}))
-      OR EXISTS (SELECT 1 FROM property_tenants pt JOIN tenants t ON t.id=pt.tenant_id WHERE pt.property_id=p.id AND t.name ILIKE $${i}))`);
+  const q = f.q && String(f.q).trim();
+  // A typed search looks up the record itself, so leftover list filters (status, state, callback, tenant, owner) must not hide it.
+  if (!q) {
+    if (f.state) { if (f.state === 'Unknown') where.push('p.state IS NULL'); else add('p.state = ?', f.state); }
+    if (f.tenant) add('EXISTS (SELECT 1 FROM property_tenants pt WHERE pt.property_id=p.id AND pt.tenant_id = ?::int)', f.tenant);
+    if (f.status) add('p.status = ?', f.status);
+    if (f.cb === 'due') where.push('p.callback_date <= $1::date');
+    if (f.cb === 'week') where.push("p.callback_date <= $1::date + 7");
+    if (f.cb === 'any') where.push('p.callback_date IS NOT NULL');
+    if (f.cb === 'none') where.push('p.callback_date IS NULL');
+    if (f.cb === 'upcoming') where.push("p.callback_date > $1::date AND p.callback_date <= $1::date + 14");
+    if (f.owner) add('EXISTS (SELECT 1 FROM property_owners po WHERE po.property_id=p.id AND po.owner_id = ?::int)', f.owner);
+  } else {
+    const parts = AddressSearch.queryParts(q);
+    const needles = parts.significant.length ? parts.significant : [q];
+    const tokenClauses = needles.map((tok) => {
+      params.push('%' + tok + '%');
+      const i = params.length;
+      return `(${searchFieldClause('p', ['address', 'city', 'state', 'zip', 'notes', 'tenancy'], i)}
+      OR ${ownerSearchClause(i, 'false')}
+      OR ${tenantSearchClause(i)})`;
+    });
+    let phone = '';
+    if (parts.digits.length >= 4) {
+      params.push('%' + parts.digits + '%');
+      phone = ` OR EXISTS (SELECT 1 FROM property_owners po JOIN owners o ON o.id=po.owner_id WHERE po.property_id=p.id AND regexp_replace(concat_ws(' ',o.phone1,o.phone2,o.phone3,o.phone4,o.phone5),'\\D','','g') LIKE $${params.length})`;
+    }
+    where.push('((' + tokenClauses.join(' AND ') + ')' + phone + ')');
   }
   return { where: ' WHERE ' + where.join(' AND '), params };
 }
@@ -131,6 +157,12 @@ const sortLinks = (f, base, keep, addrKey = 'addr') => `<span class="sort small"
 async function listProps(f, limit = 200, offset = 0) {
   const { where, params } = buildFilter(f);
   const order = Nav.sortSql(f.sort); // default: newest added first (same-batch rows keep the State/City order)
+  const q = f.q && String(f.q).trim();
+  if (q) {
+    const rows = await db.query(`${PROP_SELECT}${where} ORDER BY ${order}`, params);
+    const ranked = AddressSearch.rankRecords(rows, q);
+    return { n: ranked.length, rows: ranked.slice(offset, offset + limit) };
+  }
   const [{ n }] = await db.query(`SELECT count(*)::int n FROM properties p${where}`, params);
   const rows = await db.query(`${PROP_SELECT}${where} ORDER BY ${order} LIMIT ${limit} OFFSET ${offset}`, params);
   return { n, rows };
@@ -162,7 +194,7 @@ app.get('/', wrap(async (req, res) => {
     <a class="card" href="/owners"><b>${c.owners}</b><span>Owners</span></a>
     <a class="card" href="/tenants"><b>${c.tenants}</b><span>Tenants</span></a>
   </div>
-  <div class="actions"><a class="btn" href="/properties/new">+ Add property</a> <a class="btn ghost" href="/owners/new">+ Add owner</a> <a class="btn ghost" href="/export.csv">Export CSV</a> <a class="btn ghost" href="/admin/import-owner-ages">Import owner ages</a> <a class="btn ghost" href="/admin/import-crexi-weekly">Import Crexi week</a></div>
+  <div class="actions"><a class="btn" href="/properties/new">+ Add property</a> <a class="btn ghost" href="/owners/new">+ Add owner</a> <a class="btn ghost" href="/export.csv">Export CSV</a> <a class="btn ghost" href="/admin/import-owner-ages">Import owner ages</a> <a class="btn ghost" href="/admin/import-crexi-weekly">Import Crexi week</a> <a class="btn ghost" href="/admin/import-crexi-records">Import Crexi records</a> <a class="btn ghost" href="/admin/import-analyst-leases">Import analyst leases</a> <a class="btn ghost" href="/admin/import-property-owners">Import properties</a> <a class="btn ghost" href="/admin/delete-properties">Bulk delete properties</a></div>
   <h2>Properties by state</h2>${stateGrid(states)}
   <h2>Recent activity</h2>${recent.length ? activityList(recent, true) : '<p class="muted">No calls logged in the app yet.</p>'}`, { active: 'home' }));
 }));
@@ -232,6 +264,33 @@ app.get('/properties', wrap(async (req, res) => {
   ${sortLinks(f, '/properties', f)}</p>
   ${propertyRows(rows, { list: f })}${pager(n, page, 100, '/properties' + qs(f))}`, { active: 'properties', q: f.q }));
 }));
+function compSearchWhere(q, params) {
+  const parts = AddressSearch.queryParts(q);
+  const needles = parts.significant.length ? parts.significant : [q];
+  const clauses = needles.map((tok) => {
+    params.push('%' + tok + '%');
+    const i = params.length;
+    return `(c.address ILIKE $${i} OR c.city ILIKE $${i} OR c.state ILIKE $${i} OR c.zip ILIKE $${i} OR c.notes ILIKE $${i} OR c.source ILIKE $${i})`;
+  });
+  return clauses.join(' AND ');
+}
+function compSearchRows(kind, rows) {
+  const base = kind === 'sale' ? '/comps/sales/' : '/comps/leases/';
+  return `<div class="list">${rows.map((c) => {
+    const loc = [c.city, c.state, c.zip].filter(Boolean).join(', ');
+    const extra = kind === 'sale'
+      ? [money(c.price), fmtDate(c.sale_date)].filter(Boolean).join(' · ')
+      : [c.tenant, fmtDate(c.start_date)].filter(Boolean).join(' · ');
+    return `<a class="row" href="${base}${c.id}"><div class="r-main"><strong>${esc(c.address || (kind === 'sale' ? 'Sale comp' : 'Lease comp'))}</strong><span class="muted">${esc(loc)}</span></div>
+  <div class="r-meta"><span>${esc(extra)}</span></div></a>`;
+  }).join('')}</div>`;
+}
+async function searchComps(table, q, limit = 50) {
+  const params = [];
+  const sql = `SELECT * FROM ${table} c WHERE ${compSearchWhere(q, params)} LIMIT 500`;
+  const rows = await db.query(sql, params);
+  return AddressSearch.rankRecords(rows, q).slice(0, limit);
+}
 app.get('/search', wrap(async (req, res) => {
   const q = nz(req.query.q) || '';
   if (!q) return res.redirect('/properties');
@@ -241,10 +300,14 @@ app.get('/search', wrap(async (req, res) => {
     WHERE o.name ILIKE $1 OR o.entity ILIKE $1 OR o.email ILIKE $1 ${digits.length >= 4 ? `OR regexp_replace(concat_ws(' ',phone1,phone2,phone3,phone4,phone5),'\\D','','g') LIKE $2` : ''}
     ORDER BY o.name LIMIT 50`, digits.length >= 4 ? [like, '%' + digits + '%'] : [like]);
   const tenants = await db.query('SELECT id, name FROM tenants WHERE name ILIKE $1 ORDER BY name LIMIT 20', [like]);
+  const sales = await searchComps('sale_comps', q, 50);
+  const leases = await searchComps('lease_comps', q, 50);
   res.send(layout('Search', `<h1>Results for “${esc(q)}”</h1>
   ${tenants.length ? `<h2>Tenants (${tenants.length})</h2><div class="chips">${tenants.map((t) => `<a href="/tenants/${t.id}">${esc(t.name)}</a>`).join('')}</div>` : ''}
   ${owners.length ? `<h2>Owners (${owners.length})</h2>${ownerRows(owners)}` : ''}
-  <h2>Properties (${n})</h2>${propertyRows(rows, { list: { q } })}`, { q }));
+  <h2>Properties (${n})</h2>${propertyRows(rows, { list: { q } })}
+  ${sales.length ? `<h2>Sale comps (${sales.length})</h2>${compSearchRows('sale', sales)}` : ''}
+  ${leases.length ? `<h2>Lease comps (${leases.length})</h2>${compSearchRows('lease', leases)}` : ''}`, { q }));
 }));
 function ownerRows(owners) {
   return `<div class="list">${owners.map((o) => `<a class="row" href="/owners/${o.id}"><div class="r-main"><strong>${esc(o.name || o.entity || 'Unnamed')}</strong><span class="muted">${esc(o.name ? o.entity : '')}</span></div>
@@ -409,13 +472,13 @@ function ownerCard(o, pid) {
   ${web ? `<div><a href="${esc(web)}" target="_blank" rel="noopener">🌐 ${esc(o.website)}</a></div>` : ''}
   ${o.mailing_address ? `<div class="small">📬 ${esc(o.mailing_address)}</div>` : ''}
   ${o.notes ? `<div class="small muted pre">${esc(o.notes)}</div>` : ''}
-  ${(o._others || []).length ? `<div class="other-owned"><div class="small"><b>Other properties owned by ${esc(o.name || o.entity || 'this owner')}</b></div><ul>${o._others.map((prop) => `<li><a href="/properties/${prop.id}${o._otherQs || ''}">${esc([prop.address, prop.city, prop.state].filter(Boolean).join(', '))}</a></li>`).join('')}</ul></div>` : ''}
-  ${pid ? `<div class="o-actions small"><a href="/owners/${o.id}/edit?back=/properties/${pid}">Edit</a> · <form method="post" action="/properties/${pid}/owners/${o.id}/unlink" class="inline" onsubmit="return confirm('Unlink this owner from the property?')">${o._listFields || ''}<button class="link">Unlink</button></form></div>` : ''}</div>`;
+  ${(o._others || []).length ? `<div class="other-owned"><div class="small"><b>Other properties owned by ${esc(o.name || o.entity || 'this owner')}</b></div><ul>${o._others.map((prop) => `<li><a href="/properties/${prop.id}${o._otherQs || ''}">${esc([prop.address, prop.city, prop.state].filter(Boolean).join(', '))}</a></li>`).join('')}</ul></div>` : ''}${o._refHtml || ''}
+  ${pid ? `<div class="o-actions small"><a href="/owners/${o.id}/edit?back=${encodeURIComponent(o._back || ('/properties/' + pid))}">Edit</a> · <form method="post" action="/properties/${pid}/owners/${o.id}/unlink" class="inline" onsubmit="return confirm('Unlink this owner from the property?')">${o._listFields || ''}<button class="link">Unlink</button></form></div>` : ''}</div>`;
 }
 function activityList(acts, withProp = false, edit = null) {
   const canEdit = edit && edit.propertyId;
   return `<ul class="acts">${acts.map((a) => `<li class="k-${esc(a.kind)}"><div><b>${esc(a.outcome || (a.kind === 'note' ? 'Note' : a.kind === 'lead' ? 'Marked as lead' : a.kind))}</b>
-  <span class="muted small">${a.activity_date ? fmtDate(a.activity_date) : a.kind === 'import' ? 'date not recorded' : ''}${a.owner_name ? ' · ' + esc(a.owner_name) : ''}${a.phone_called ? ' · called ' + esc(a.phone_called) : ''}${a.callback_date ? ' · callback ' + fmtDate(a.callback_date) : ''}</span></div>
+  <span class="muted small">${a.activity_date ? fmtDate(a.activity_date) : a.kind === 'import' ? 'date not recorded' : ''}${a.owner_name ? ' · ' + esc(a.owner_name) : ''}${a.callback_date ? ' · callback ' + fmtDate(a.callback_date) : ''}</span></div>
   ${withProp ? `<div class="small"><a href="/properties/${a.property_id}">${esc(a.address)}, ${esc(a.city || '')} ${esc(a.state || '')}</a></div>` : ''}
   ${a.notes ? `<div class="pre small">${esc(a.notes)}</div>` : ''}
   ${canEdit && a.kind === 'call' ? `<form method="post" action="/properties/${edit.propertyId}/activities/${a.id}/date" class="edit-date">${edit.hidden || ''}<label class="small">Edit date <input type="date" name="activity_date" value="${isoDate(a.activity_date)}" title="Eastern Time date" required></label> <button class="btn ghost small">Save</button></form>` : ''}
@@ -478,6 +541,60 @@ app.post('/properties', wrap(async (req, res) => {
 function contextQuery(src) {
   return { ...Nav.listFromQuery(src), ...Return.returnQuery(Return.returnFromQuery(src)) };
 }
+function propertiesFromLinks(links, extra) {
+  const map = new Map();
+  for (const row of extra || []) if (row && row.id) map.set(Number(row.id), { id: Number(row.id), address: row.address, city: row.city, state: row.state, notes: row.notes });
+  for (const link of links || []) {
+    const id = Number(link.property_id);
+    if (!map.has(id)) map.set(id, { id, address: link.address, city: link.city, state: link.state });
+  }
+  return [...map.values()];
+}
+function refPropertyQs(pageQuery, fromId) {
+  return qs({ ...pageQuery, ret: fromId });
+}
+function alsoCheckboxHtml(groups) {
+  const seen = new Set();
+  const union = [];
+  for (const g of groups || []) {
+    for (const prop of g.properties || []) {
+      if (seen.has(Number(prop.id))) continue;
+      seen.add(Number(prop.id));
+      union.push(prop);
+    }
+  }
+  const box = (ownerKey, props) => `<div class="also-apply wide" data-also-owner="${ownerKey}"><span class="small">Also applies to:</span>${props.map((prop) => `<label class="chk"><input type="checkbox" name="also_${prop.id}" value="1" checked> ${esc(prop.address)}${prop.city ? ', ' + esc(prop.city) : ''}</label>`).join('')}</div>`;
+  if (!union.length) return '';
+  const parts = [box('*', union)];
+  for (const g of groups || []) if (g.properties && g.properties.length) parts.push(box(String(g.ownerId), g.properties));
+  return parts.join('');
+}
+function sameOwnerRefHtml(refs, pageQuery, fromId) {
+  if (!refs || !refs.length) return '';
+  const q = refPropertyQs(pageQuery, fromId);
+  return refs.map((ref) => {
+    const prop = ref.property;
+    const label = [prop.address, prop.city, prop.state].filter(Boolean).join(', ');
+    const people = (ref.owners || []).filter((o) => o && (o.name || o.entity) && !OwnerRefs.isPointerOwner(o));
+    const names = people.length
+      ? people.map((o) => `<li><a href="/properties/${prop.id}${q}">${esc(o.name || o.entity)}</a>${o.entity && o.name ? ` <span class="muted">${esc(o.entity)}</span>` : ''}</li>`).join('')
+      : '';
+    return `<div class="other-owned same-owner-ref"><div class="small">Same owner as <a href="/properties/${prop.id}${q}">${esc(label)}</a></div>${names ? `<ul>${names}</ul>` : ''}</div>`;
+  }).join('');
+}
+async function alsoForProperty(db, property, ownersOnProperty) {
+  const people = await People.loadPeople(db);
+  const groups = People.alsoApplies(property.id, ownersOnProperty || [], people.owners, people.links, people.keyOf);
+  const refs = OwnerRefs.resolveRefs({
+    property, ownersOnProperty: ownersOnProperty || [],
+    properties: propertiesFromLinks(people.links, [property]),
+    links: people.links, owners: people.owners,
+  });
+  const extra = OwnerRefs.alsoFromRefs(property.id, refs);
+  const fallbackId = (ownersOnProperty && ownersOnProperty[0] && ownersOnProperty[0].id) || 0;
+  return { groups: OwnerRefs.mergeAlsoGroups(groups, extra, 'Same owner', fallbackId), refs, people };
+}
+
 function listFields(f) {
   return [...Nav.LIST_KEYS, ...Return.KEYS].filter((k) => f && f[k] != null && String(f[k]) !== '').map((k) => `<input type="hidden" name="${esc(k)}" value="${esc(f[k])}">`).join('');
 }
@@ -555,10 +672,32 @@ function propArrow(dir, row, f) {
 }
 async function neighborNav(id, f) {
   const { where, params } = buildFilter(f);
+  const q = f.q && String(f.q).trim();
+  if (q) {
+    // Search lists are shown in address-match rank order (listProps), so walk that same order.
+    const ranked = AddressSearch.rankRecords(await db.query(`${PROP_SELECT}${where} ORDER BY ${Nav.sortSql(f.sort)}`, params), q)
+      .map((r) => ({ id: r.id, address: r.address }));
+    const nav = Nav.neighborsOf(ranked, id);
+    if (nav.inList) return { ...nav, fellOut: false };
+  }
   const rows = await db.query(`SELECT p.id, p.address FROM properties p ${where} OR p.id = $${params.length + 1} ORDER BY ${Nav.sortSql(f.sort)}`, [...params, id]);
   const nav = Nav.neighborsOf(rows, id);
   const [hit] = await db.query(`SELECT 1 FROM properties p ${where} AND p.id = $${params.length + 1}`, [...params, id]);
   return { ...nav, fellOut: !hit };
+}
+// A record opened from a search with one match (an exact address lookup) or that is not among the
+// search matches has no search neighbors. Previous/next then walk that property's state list in the
+// /states/XX default order, carrying state + from=state. The page keeps q, so logging a call and the
+// reload that follows resolve the same fallback, and delete-next uses it too.
+async function searchStateFallback(id, list, ret, state) {
+  const q = list && list.q && String(list.q).trim();
+  if (!q || (ret && Return.ORDERED.has(ret.from))) return null;
+  const { where, params } = buildFilter(list);
+  const ranked = AddressSearch.rankRecords(await db.query(`${PROP_SELECT}${where} ORDER BY ${Nav.sortSql(list.sort)}`, params), q);
+  if (ranked.length > 1 && ranked.some((r) => Number(r.id) === Number(id))) return null;
+  const stateList = { state: state || 'Unknown' };
+  const stateRet = Return.returnFromQuery({ from: 'state', ret: ret && ret.ret ? ret.ret : '' });
+  return { list: stateList, ret: stateRet, walk: await neighborNav(id, stateList), matches: ranked.length };
 }
 app.get('/properties/:id', wrap(async (req, res) => {
   const p = await loadProperty(parseInt(req.params.id) || 0); if (!p) return res.status(404).send(layout('Not found', '<h1>Not found</h1>'));
@@ -569,16 +708,22 @@ app.get('/properties/:id', wrap(async (req, res) => {
   if (ordered) {
     const rows = await callbackSection(ret, list);
     walk = Return.neighborsInCallbackList(rows, p.id, ret.cb_at);
-  } else walk = await neighborNav(p.id, list);
+  }
+  const searchFb = ordered ? null : await searchStateFallback(p.id, list, ret, p.state);
+  if (!ordered) walk = searchFb ? searchFb.walk : await neighborNav(p.id, list);
   const keptAt = ordered ? (walk.fellOut ? ret.cb_at : walk.index) : null;
   const pageQuery = { ...list, ...Return.returnQuery(ret ? { ...ret, cb_at: keptAt } : null) };
-  const prevQuery = ordered ? { ...list, ...Return.returnQuery({ ...ret, cb_at: walk.index - 1 }) } : pageQuery;
-  const nextQuery = ordered ? { ...list, ...Return.returnQuery({ ...ret, cb_at: walk.fellOut ? walk.index : walk.index + 1 }) } : pageQuery;
+  const fbQuery = searchFb ? { ...searchFb.list, ...Return.returnQuery(searchFb.ret) } : null;
+  const prevQuery = ordered ? { ...list, ...Return.returnQuery({ ...ret, cb_at: walk.index - 1 }) } : (fbQuery || pageQuery);
+  const nextQuery = ordered ? { ...list, ...Return.returnQuery({ ...ret, cb_at: walk.fellOut ? walk.index : walk.index + 1 }) } : (fbQuery || pageQuery);
   const backInfo = Return.backTarget(list, ret, ordered ? walk.anchorId : null);
   const facts = [['Tenancy', p.tenancy], ['RBA', p.rba ? numf(p.rba) + ' sf' : ''], ['Acres', numf(p.acres, 2)], ['Year built', p.year_built], ['Sale date', fmtDate(p.sale_date)], ['Price', money(p.price)], ['Cap rate', pct(p.cap_rate)], ['Last contacted', fmtDate(p.last_contacted)]].filter((x) => x[1]);
   const mapQ = encodeURIComponent([p.address, p.city, p.state, p.zip].filter(Boolean).join(', '));
   p._openComp = req.query.logcomp === '1'; const compsHtml = await comps.compsPanel(p);
   const compSaved = req.query.comp === 'sale' || req.query.comp === 'lease' ? `<p class="box ok">${req.query.comp === 'sale' ? 'Sale' : 'Lease'} comp saved.</p>` : '';
+  const ownerNotice = req.query.notice === 'owner-deleted' ? '<p class="box ok">Owner contact deleted.</p>'
+    : req.query.notice === 'owner-unlinked' ? '<p class="box ok">Owner unlinked from this property.</p>'
+    : '';
   const hidden = listFields(pageQuery);
   const back = backInfo ? `<a class="back-callbacks" href="${backInfo.href}">${esc(backInfo.label)}</a>` : '';
   let originBack = '';
@@ -590,10 +735,13 @@ app.get('/properties/:id', wrap(async (req, res) => {
     }
   }
   const bundle = await People.loadRelated(db, p.owners);
-  const alsoGroups = People.alsoApplies(p.id, p.owners, bundle.owners, bundle.links, bundle.keyOf);
+  const alsoInfo = await alsoForProperty(db, p, p.owners);
+  const alsoGroups = alsoInfo.groups;
+  const ownerRefs = alsoInfo.refs;
   const otherQs = qs({ ...pageQuery, ret: p.id });
   const othersOf = new Map(alsoGroups.map((g) => [g.ownerId, g.properties]));
-  const alsoHtml = alsoGroups.map((g) => `<div class="also-apply wide" data-also-owner="${g.ownerId}"><span class="small">Also applies to:</span>${g.properties.map((prop) => `<label class="chk"><input type="checkbox" name="also_${prop.id}" value="1" checked> ${esc(prop.address)}${prop.city ? ', ' + esc(prop.city) : ''}</label>`).join('')}</div>`).join('');
+  const alsoHtml = alsoCheckboxHtml(alsoGroups);
+  const refHtml = sameOwnerRefHtml(ownerRefs, pageQuery, p.id);
   const oms = await db.query(`SELECT id, filename FROM property_documents WHERE property_id=$1
     OR sale_comp_id IN (SELECT id FROM sale_comps WHERE property_id=$1)
     OR lease_comp_id IN (SELECT id FROM lease_comps WHERE property_id=$1) ORDER BY id`, [p.id]);
@@ -602,12 +750,13 @@ app.get('/properties/:id', wrap(async (req, res) => {
   <div class="ph"><div><h1>${esc(p.address)}${newBadge(p)}</h1><p class="muted">${esc([p.city, p.state || p.state_raw, p.zip].filter(Boolean).join(', '))} · <a href="https://www.google.com/maps/search/?api=1&query=${mapQ}" target="_blank" rel="noopener">Map</a></p>${omHtml}</div>
   <div class="ph-side"><div>${badge(p.status)} ${leadBadge(p)} ${p.lead_at ? `<span class="muted small">${esc(fmtStamp(p.lead_at))}</span>` : ''} ${p.callback_date ? `<span class="${p.cb_due ? 'due' : 'muted'}">Callback ${fmtDate(p.callback_date)}</span>` : ''}</div>
   <nav class="prop-nav" aria-label="Properties in this calling list">${propArrow('prev', walk.prev, prevQuery)}<span class="muted small">${walk.total ? `${Math.min(walk.index, walk.total - 1) + 1} of ${walk.total}` : ''}</span>${propArrow('next', walk.next, nextQuery)}</nav>
-  ${walk.fellOut ? `<p class="muted small">${ordered ? 'This record is no longer in that list. Previous and next use the neighboring rows.' : 'This record no longer matches the list filter. Previous and next stay in that list order.'}</p>` : ''}
+  ${searchFb ? `<p class="muted small nav-fallback">Search had ${searchFb.matches === 1 ? 'one match' : searchFb.matches ? 'other matches' : 'no other matches'}. Previous and next walk ${esc(searchFb.list.state)} properties.</p>` : ''}
+  ${!searchFb && walk.fellOut ? `<p class="muted small">${ordered ? 'This record is no longer in that list. Previous and next use the neighboring rows.' : 'This record no longer matches the list filter. Previous and next stay in that list order.'}</p>` : ''}
   ${p.lead_at ? `<p class="small">${p.lead_note ? esc(p.lead_note) : ''}</p><form method="post" action="/properties/${p.id}/unlead">${hidden}<button class="btn ghost small">Remove from leads</button></form>` : `<form method="post" action="/properties/${p.id}/lead" class="form">${hidden}<label>Lead note (optional)<input name="lead_note" maxlength="280" placeholder="Confirmed initial interest"></label><button class="btn small">Mark as lead</button></form>`}</div></div>
   <div class="chips">${p.tenants.map((t) => `<a href="/tenants/${t.id}">${esc(t.name)}</a>`).join('')}</div>
-  ${compSaved}<p class="actions"><a class="btn small" href="/properties/${p.id}${qs(pageQuery)}${qs(pageQuery) ? '&' : '?'}logcomp=1#comps">+ Log comp</a> <a class="btn ghost small" href="#comps">Comps</a></p>
+  ${compSaved}${ownerNotice}<p class="actions"><a class="btn small" href="/properties/${p.id}${qs(pageQuery)}${qs(pageQuery) ? '&' : '?'}logcomp=1#comps">+ Log comp</a> <a class="btn ghost small" href="#comps">Comps</a></p>
   <div class="cols"><section>
-   <h2>Owner contacts</h2>${p.owners.map((o) => { o._listFields = hidden; o._others = othersOf.get(Number(o.id)) || []; o._otherQs = otherQs; return ownerCard(o, p.id); }).join('') || '<p class="muted">No owner linked.</p>'}
+   <h2 id="owners">Owner contacts</h2>${p.owners.map((o) => { o._listFields = hidden; o._others = othersOf.get(Number(o.id)) || []; o._otherQs = otherQs; o._back = '/properties/' + p.id + qs(pageQuery); o._refHtml = OwnerRefs.isPointerOwner(o) ? refHtml : ''; return ownerCard(o, p.id); }).join('') || (refHtml ? `<p class="muted">Owner contacts for this building are on the linked record:</p>${refHtml}` : '<p class="muted">No owner linked.</p>')}${p.owners.length && refHtml && !p.owners.some((o) => OwnerRefs.isPointerOwner(o)) ? refHtml : ''}
    <details class="box"><summary>+ Add / link owner</summary>
     <form method="post" action="/properties/${p.id}/owners" class="form grid">${hidden}
      <label class="wide">Link existing owner — search by name/entity/phone<input name="existing_q" placeholder="e.g. Smith or 813555"></label>
@@ -622,41 +771,14 @@ app.get('/properties/:id', wrap(async (req, res) => {
     <input type="hidden" name="kind" value="call">
     <label>Outcome<select name="outcome">${OUTCOMES.map((o) => `<option>${o}</option>`).join('')}</select></label>
     <label>Date<input type="date" name="activity_date" value="${today()}" data-call-date="auto" autocomplete="off"></label>
-    <label>Contact<select name="owner_id">${(p.owners.length === 1 ? p.owners : []).map((o) => `<option value="${o.id}">${esc(o.name || o.entity)}</option>`).join('')}<option value="">—</option>${(p.owners.length === 1 ? [] : p.owners).map((o) => `<option value="${o.id}">${esc(o.name || o.entity)}</option>`).join('')}</select></label>
-    <label>Number called<select name="phone_called">${(p.owners.length === 1 ? [p.owners[0].phone1, p.owners[0].phone2, p.owners[0].phone3, p.owners[0].phone4, p.owners[0].phone5].filter(Boolean) : []).map((ph) => `<option value="${esc(ph)}">${esc(ph)}</option>`).join('')}<option value="__other">Other / not listed</option></select></label>
-    <label data-phone-other hidden>Other number<input name="phone_called_other" maxlength="40" placeholder="Number you dialed"></label>
+    <label>Contact<select name="owner_id"><option value="">—</option>${p.owners.map((o) => `<option value="${o.id}">${esc(o.name || o.entity)}</option>`).join('')}</select></label>
     <label>Callback date<input type="date" name="callback_date"></label>
     <label class="wide">Notes<textarea name="notes" rows="3" placeholder="What did they say?"></textarea></label>
     <label class="wide chk"><input type="checkbox" name="clear_cb" value="1"> Clear existing callback</label>
     <label class="wide chk"><input type="checkbox" name="log_comp" value="1"> They shared rent or sale numbers — log a comp next</label>
     ${alsoHtml}
     <div class="wide"><button>Save call</button></div></form>
-   <script>(function () {
-    var form = document.querySelector('form.logcall'); if (!form) return;
-    var sel = form.querySelector('select[name=owner_id]');
-    var num = form.querySelector('select[name=phone_called]');
-    var other = form.querySelector('[data-phone-other]');
-    var phones = ${JSON.stringify(p.owners.map((o) => ({ id: String(o.id), phones: [o.phone1, o.phone2, o.phone3, o.phone4, o.phone5].filter(Boolean) }))).replace(/</g, '\\u003c')};
-    function fillNumbers() {
-      var id = sel ? sel.value : '';
-      var list = (phones.find(function (row) { return row.id === id; }) || {}).phones || [];
-      var prev = num.value;
-      num.innerHTML = '';
-      if (!list.length) { var blank = document.createElement('option'); blank.value = ''; blank.textContent = '—'; num.appendChild(blank); }
-      list.forEach(function (phone, i) { var opt = document.createElement('option'); opt.value = phone; opt.textContent = phone; if (i === 0) opt.selected = true; num.appendChild(opt); });
-      var extra = document.createElement('option'); extra.value = '__other'; extra.textContent = 'Other / not listed'; num.appendChild(extra);
-      if (prev && list.indexOf(prev) >= 0) num.value = prev;
-      other.hidden = num.value !== '__other';
-    }
-    function sync() {
-      var id = sel ? sel.value : '';
-      form.querySelectorAll('[data-also-owner]').forEach(function (el) { var on = el.getAttribute('data-also-owner') === id; el.hidden = !on; el.querySelectorAll('input').forEach(function (input) { input.disabled = !on; }); });
-      fillNumbers();
-    }
-    if (sel) sel.addEventListener('change', sync);
-    num.addEventListener('change', function () { other.hidden = num.value !== '__other'; });
-    sync();
-  })();</script>
+   <script>(function () { var form = document.querySelector('form.logcall'); if (!form) return; var sel = form.querySelector('select[name=owner_id]'); function sync() { var id = sel ? sel.value : ''; var hasUnion = !!form.querySelector('[data-also-owner="*"]'); form.querySelectorAll('[data-also-owner]').forEach(function (el) { var key = el.getAttribute('data-also-owner'); var on = id ? key === id : (hasUnion ? key === '*' : true); el.hidden = !on; el.querySelectorAll('input').forEach(function (input) { input.disabled = !on; }); }); } if (sel) sel.addEventListener('change', sync); sync(); })();</script>
    <details class="box"><summary>+ Add a note</summary><form method="post" action="/properties/${p.id}/activities" class="form">${hidden}<input type="hidden" name="kind" value="note">
     <textarea name="notes" rows="3" required></textarea><button>Save note</button></form></details>
    <h2>Activity</h2>${p.activities.length ? activityList(p.activities, false, { propertyId: p.id, hidden }) : '<p class="muted">No activity yet.</p>'}
@@ -698,21 +820,14 @@ app.post('/properties/:id/delete', wrap(async (req, res) => {
   const id = parseInt(req.params.id);
   const list = Nav.listFromQuery(req.body);
   const ret = Return.returnFromQuery(req.body);
-  if (ret) {
-    const rows = await callbackSection(ret, list);
-    const walk = Return.neighborsInCallbackList(rows, id, ret.cb_at);
-    const target = Nav.recordAfterDelete(walk);
-    await db.query('DELETE FROM properties WHERE id=$1', [id]);
-    People.invalidate();
-    if (!target) return res.redirect(Return.listUrl({ ...ret, cb_at: null }, null));
-    const at = walk.next && Number(target.id) === Number(walk.next.id) ? walk.index : Math.max(0, walk.index - 1);
-    return res.redirect(`/properties/${target.id}${qs({ ...list, ...Return.returnQuery({ ...ret, cb_at: at }) })}`);
-  }
-  const walk = await neighborNav(id, list);
-  const target = Nav.recordAfterDelete(walk);
+  const ordered = !!(ret && Return.ORDERED.has(ret.from));
+  const [row] = await db.query('SELECT state FROM properties WHERE id=$1', [id]);
+  const fb = row && !ordered ? await searchStateFallback(id, list, ret, row.state) : null;
+  const target = await Nav.deleteTarget({ id, list: fb ? fb.list : list, ret: fb ? fb.ret : ret, ordered,
+    orderedRows: () => callbackSection(ret, list), filteredWalk: async () => (fb ? fb.walk : neighborNav(id, list)), Return, qs });
   await db.query('DELETE FROM properties WHERE id=$1', [id]);
   People.invalidate();
-  res.redirect(target ? `/properties/${target.id}${qs(list)}` : '/properties' + qs(list));
+  res.redirect(target);
 }));
 app.post('/properties/:id/lead', wrap(async (req, res) => {
   const id = parseInt(req.params.id);
@@ -732,16 +847,6 @@ app.post('/properties/:id/unlead', wrap(async (req, res) => {
   res.redirect('/properties/' + id + qs(contextQuery(req.body)));
 }));
 const STATUS_FROM_OUTCOME = { Talked: 'Talked', Interested: 'Interested', 'Not interested': 'Not interested', 'Do not call': 'Do not call' };
-function phoneCalled(body, owner) {
-  const choice = String((body && body.phone_called) || '').trim();
-  if (!choice) return null;
-  if (choice === '__other') {
-    const other = nz(body.phone_called_other);
-    return other ? other.slice(0, 40) : null;
-  }
-  const phones = owner ? [owner.phone1, owner.phone2, owner.phone3, owner.phone4, owner.phone5].filter(Boolean) : [];
-  return phones.includes(choice) ? choice.slice(0, 40) : null;
-}
 function applyCallTouch(t, propertyId, { date, outcome, cb, clear }) {
   const newStatus = STATUS_FROM_OUTCOME[outcome] || null;
   return t.query(`UPDATE properties SET last_contacted = GREATEST(COALESCE(last_contacted, $2::date), $2::date),
@@ -755,28 +860,32 @@ app.post('/properties/:id/activities', wrap(async (req, res) => {
   const outcome = kind === 'call' ? (OUTCOMES.includes(b.outcome) ? b.outcome : 'No answer') : null;
   const date = ndate(b.activity_date) || today(); const cb = kind === 'call' ? ndate(b.callback_date) : null;
   await db.tx(async (t) => {
-    const ownerId = parseInt(b.owner_id, 10) || null;
-    let owner = null;
-    if (kind === 'call' && ownerId) {
-      const [ownerRow] = await t.query('SELECT id, name, entity, phone1, phone2, phone3, phone4, phone5 FROM owners WHERE id=$1', [ownerId]);
-      owner = ownerRow || { id: ownerId, name: '' };
-    }
-    const dialed = kind === 'call' ? phoneCalled(b, owner) : null;
-    const [act] = await t.query('INSERT INTO activities (property_id, owner_id, kind, outcome, notes, activity_date, callback_date, phone_called) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id',
-      [id, ownerId, kind, outcome, nz(b.notes), date, cb, dialed]);
+    const [act] = await t.query('INSERT INTO activities (property_id, owner_id, kind, outcome, notes, activity_date, callback_date) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id',
+      [id, parseInt(b.owner_id) || null, kind, outcome, nz(b.notes), date, cb]);
     if (kind === 'call') {
       await applyCallTouch(t, id, { date, outcome, cb, clear: b.clear_cb === '1' });
-      if (ownerId && owner) {
-        const bundle = await People.loadRelated(t, [owner]);
-        const [group] = People.alsoApplies(id, [owner], bundle.owners, bundle.links, bundle.keyOf);
-        const wanted = new Set(People.checkedAlso(b));
-        const who = owner.name || owner.entity || 'the owner';
-        for (const prop of (group && group.properties) || []) {
-          if (!wanted.has(prop.id)) continue;
-          await t.query(`INSERT INTO activities (property_id, owner_id, kind, outcome, notes, activity_date, parent_activity_id, phone_called)
-            VALUES ($1,$2,'call',$3,$4,$5,$6,$7)`, [prop.id, prop.ownerId || ownerId, outcome, `Logged via owner ${who} from property #${id}`, date, act.id, dialed]);
-          await applyCallTouch(t, prop.id, { date, outcome, cb: null, clear: false });
+      const ownerId = parseInt(b.owner_id, 10) || 0;
+      const [propRow] = await t.query('SELECT id, address, city, state, notes FROM properties WHERE id=$1', [id]);
+      let ownersOnProperty = await t.query(`SELECT o.id, o.name, o.entity, o.phone1, o.phone2, o.phone3, o.phone4, o.phone5, o.notes
+        FROM owners o JOIN property_owners po ON po.owner_id=o.id WHERE po.property_id=$1`, [id]);
+      const [ownerRow] = ownerId ? await t.query('SELECT id, name, entity, phone1, phone2, phone3, phone4, phone5, notes FROM owners WHERE id=$1', [ownerId]) : [null];
+      const selected = ownerRow ? [ownerRow] : ownersOnProperty;
+      const alsoInfo = await alsoForProperty(t, propRow || { id }, selected.length ? selected : ownersOnProperty);
+      const wanted = new Set(People.checkedAlso(b));
+      const seen = new Set();
+      const targets = [];
+      for (const group of alsoInfo.groups || []) {
+        for (const prop of group.properties || []) {
+          if (!wanted.has(prop.id) || seen.has(Number(prop.id))) continue;
+          seen.add(Number(prop.id));
+          targets.push(prop);
         }
+      }
+      const who = (ownerRow && (ownerRow.name || ownerRow.entity)) || 'the owner';
+      for (const prop of targets) {
+        await t.query(`INSERT INTO activities (property_id, owner_id, kind, outcome, notes, activity_date, parent_activity_id)
+          VALUES ($1,$2,'call',$3,$4,$5,$6)`, [prop.id, prop.ownerId || ownerId || null, outcome, `Logged via owner ${who} from property #${id}`, date, act.id]);
+        await applyCallTouch(t, prop.id, { date, outcome, cb: null, clear: false });
       }
     } else await t.query('UPDATE properties SET updated_at=now() WHERE id=$1', [id]);
   });
@@ -836,7 +945,7 @@ app.get('/properties/:id/link-owner', wrap(async (req, res) => {
   <ul class="acts">${owners.map((o) => `<li><form method="post" action="/properties/${id}/owners/${o.id}/link" class="inline"><button>Link</button></form> <b>${esc(o.name || '')}</b> <span class="muted">${esc(o.entity || '')} ${esc(o.phone1 || '')}</span></li>`).join('') || '<li class="muted">No matches.</li>'}</ul>`));
 }));
 app.post('/properties/:id/owners/:oid/link', wrap(async (req, res) => { await db.query('INSERT INTO property_owners VALUES ($1,$2) ON CONFLICT DO NOTHING', [parseInt(req.params.id), parseInt(req.params.oid)]); People.invalidate(); res.redirect('/properties/' + parseInt(req.params.id)); }));
-app.post('/properties/:id/owners/:oid/unlink', wrap(async (req, res) => { await db.query('DELETE FROM property_owners WHERE property_id=$1 AND owner_id=$2', [parseInt(req.params.id), parseInt(req.params.oid)]); People.invalidate(); res.redirect('/properties/' + parseInt(req.params.id) + qs(contextQuery(req.body))); }));
+app.post('/properties/:id/owners/:oid/unlink', wrap(async (req, res) => { await db.query('DELETE FROM property_owners WHERE property_id=$1 AND owner_id=$2', [parseInt(req.params.id), parseInt(req.params.oid)]); People.invalidate(); res.redirect(withNotice('/properties/' + parseInt(req.params.id) + qs(contextQuery(req.body)), 'owner-unlinked')); }));
 
 // ---------- owners ----------
 app.get('/owners', wrap(async (req, res) => {
@@ -864,6 +973,19 @@ const nyear = (v) => { const n = Number(nz(v)); return Number.isInteger(n) && n 
 const nconf = (v) => { const s = (nz(v) || '').toLowerCase(); return s === 'high' || s === 'medium' || s === 'low' ? s : null; };
 const ownerVals = (b) => [nz(b.name), nz(b.entity), nz(b.age), nyear(b.birth_year), nz(b.age_source), nconf(b.age_confidence), nz(b.phone1), nz(b.phone2), nz(b.phone3), nz(b.phone4), nz(b.phone5), nz(b.email), nz(b.website), nz(b.mailing_address), nz(b.notes)];
 const safeBack = (b) => (typeof b === 'string' && /^\/[a-z]/.test(b) ? b : null);
+const propertyBack = (b) => {
+  const s = safeBack(b);
+  if (!s || /[\r\n\\]/.test(s)) return null;
+  const path = s.split('?')[0];
+  return /^\/properties\/\d+$/.test(path) ? s : null;
+};
+const withNotice = (url, notice) => {
+  const hashAt = String(url).indexOf('#');
+  const hash = hashAt >= 0 ? url.slice(hashAt) : '#owners';
+  const base = hashAt >= 0 ? url.slice(0, hashAt) : url;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}notice=${encodeURIComponent(notice)}${hash}`;
+};
 app.get('/owners/new', (req, res) => res.send(layout('New owner', `<h1>New owner</h1>${ownerForm({}, '/owners')}`, { active: 'owners' })));
 app.post('/owners', wrap(async (req, res) => {
   const [o] = await db.query('INSERT INTO owners (name, entity, age, birth_year, age_source, age_confidence, phone1, phone2, phone3, phone4, phone5, email, website, mailing_address, notes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id', ownerVals(req.body));
@@ -880,8 +1002,9 @@ app.get('/owners/:id', wrap(async (req, res) => {
 }));
 app.get('/owners/:id/edit', wrap(async (req, res) => {
   const [o] = await db.query('SELECT * FROM owners WHERE id=$1', [parseInt(req.params.id) || 0]); if (!o) return res.status(404).send('Not found');
-  res.send(layout('Edit owner', `<h1>Edit owner</h1>${ownerForm(o, '/owners/' + o.id, safeBack(req.query.back))}
-  <form method="post" action="/owners/${o.id}/delete" onsubmit="return confirm('Delete this owner? Their properties stay.')"><button class="danger">Delete owner</button></form>`, { active: 'owners' }));
+  const back = safeBack(req.query.back);
+  res.send(layout('Edit owner', `<h1>Edit owner</h1>${ownerForm(o, '/owners/' + o.id, back)}
+  <form method="post" action="/owners/${o.id}/delete" onsubmit="return confirm('Delete this owner? Their properties stay.')"><input type="hidden" name="back" value="${esc(back || '')}"><button class="danger">Delete owner</button></form>`, { active: 'owners' }));
 }));
 app.post('/owners/:id', wrap(async (req, res) => {
   const id = parseInt(req.params.id);
@@ -889,7 +1012,7 @@ app.post('/owners/:id', wrap(async (req, res) => {
   People.invalidate();
   res.redirect(safeBack(req.body.back) || '/owners/' + id);
 }));
-app.post('/owners/:id/delete', wrap(async (req, res) => { await db.query('DELETE FROM owners WHERE id=$1', [parseInt(req.params.id)]); People.invalidate(); res.redirect('/owners'); }));
+app.post('/owners/:id/delete', wrap(async (req, res) => { await db.query('DELETE FROM owners WHERE id=$1', [parseInt(req.params.id)]); People.invalidate(); const back = propertyBack(req.body.back); res.redirect(back ? withNotice(back, 'owner-deleted') : '/owners'); }));
 
 // ---------- counts (used by scripts/verify.py) ----------
 app.get('/api/counts', wrap(async (req, res) => {
@@ -922,18 +1045,11 @@ app.get('/calls', wrap(async (req, res) => {
   const total = series.reduce((a, r) => a + r.n, 0);
   const todayN = typeof res.locals.callsToday === 'number' ? res.locals.callsToday : await Calls.todayCount(db);
   const ranges = [30, 90, 365].map((d) => `<a href="/calls?days=${d}" class="${d === days ? 'on' : ''}">${d} days</a>`).join(' · ');
-  const todayRows = await db.query(`SELECT a.outcome, a.phone_called, a.property_id, p.address FROM (
-    SELECT outcome, phone_called, property_id, id FROM activities
-    WHERE ${Calls.CALL_WHERE} AND ${Calls.CALL_DAY} = (now() AT TIME ZONE '${Calls.TZ}')::date
-    ORDER BY id DESC LIMIT 40) a
-    JOIN properties p ON p.id=a.property_id ORDER BY a.id DESC`);
   res.send(layout('Call activity', `<h1>Call activity</h1>
-  <p class="muted">Every logged call counts, including no-answer and wrong number, from Properties or Callbacks. Notes do not. Days are Eastern Time (${esc(Calls.TZ)}). The number dialed is shown with each call and is not a separate count.</p>
+  <p class="muted">Every logged call counts, including no-answer and wrong number, from Properties or Callbacks. Notes do not. Days are Eastern Time (${esc(Calls.TZ)}).</p>
   <p class="calls-ranges">${ranges}</p>
   <p><b>${esc(Calls.label(todayN))}</b> · <b>${total.toLocaleString('en-US')}</b> in the last ${days} days</p>
   <div class="calls-chart">${Calls.svgChart(series)}</div>
-  <h2>Today</h2>
-  ${todayRows.length ? `<ul class="acts">${todayRows.map((a) => `<li><div><b>${esc(a.outcome || 'Call')}</b> <span class="muted small"><a href="/properties/${a.property_id}">${esc(a.address)}</a>${a.phone_called ? ' · called ' + esc(a.phone_called) : ''}</span></div></li>`).join('')}</ul>` : '<p class="muted">No calls logged today.</p>'}
   <details class="box" style="margin-top:1rem"><summary>Daily totals</summary>
     <div class="tblwrap"><table class="tbl"><thead><tr><th>Date</th><th class="num">Calls</th></tr></thead>
     <tbody>${[...series].reverse().filter((r) => r.n > 0).slice(0, 60).map((r) => `<tr><td>${esc(fmtDate(r.d))}</td><td class="num">${r.n}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">No calls in this range</td></tr>'}</tbody></table></div>
@@ -1014,15 +1130,18 @@ app.post('/admin/import-crexi-weekly/preview', crexiUpload.fields([{ name: 'sold
   const line = (rows) => rows.map((r) => `<tr><td>${r.line || ''}</td><td>${esc(r.address || '')}</td><td>${esc(r.action)}</td><td class="small">${esc(r.reason || (r.propertyId ? 'linked to property #' + r.propertyId : ''))}</td></tr>`).join('');
   const docs = plan.documents.map((d) => `<tr><td>${esc(d.filename)}</td><td>${esc(d.action)}</td><td class="small">${esc(d.reason || d.address || '')}</td></tr>`).join('');
   const inserts = plan.sales.filter((r) => r.action === 'insert').length + plan.listings.filter((r) => r.action === 'insert').length;
+  const fills = plan.sales.filter((r) => r.action === 'fill').length + plan.listings.filter((r) => r.action === 'fill').length;
+  const forSale = plan.listings.filter((r) => r.action === 'insert' && r.forSale === true).length;
+  const forLease = plan.listings.filter((r) => r.action === 'insert' && r.forSale !== true).length;
   res.send(layout('Preview Crexi week', `<h1>Preview ${esc(plan.source)}</h1>
-  <p class="muted">${inserts} comp${inserts === 1 ? '' : 's'} would be added. Nothing has been saved.</p>
+  <p class="muted">${inserts} comp${inserts === 1 ? '' : 's'} would be added (${plan.sales.filter((r) => r.action === 'insert').length} sale, ${forSale} for sale, ${forLease} for lease). ${fills} existing record${fills === 1 ? '' : 's'} would be filled in blanks only. Nothing has been saved.</p>
   <h2>Sold comps</h2>
   ${plan.sales.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>Row</th><th>Address</th><th></th><th>Note</th></tr></thead><tbody>${line(plan.sales)}</tbody></table></div>` : '<p class="muted">No sold file.</p>'}
   <h2>New listings</h2>
   ${plan.listings.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>Row</th><th>Address</th><th></th><th>Note</th></tr></thead><tbody>${line(plan.listings)}</tbody></table></div>` : '<p class="muted">No listings file.</p>'}
   <h2>Offering memorandums</h2>
   ${plan.documents.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>File</th><th></th><th>Note</th></tr></thead><tbody>${docs}</tbody></table></div>` : '<p class="muted">No PDFs.</p>'}
-  ${inserts || plan.documents.some((d) => d.action === 'link') ? `<form method="post" action="/admin/import-crexi-weekly/apply" class="form"><input type="hidden" name="token" value="${esc(token)}"><button>Apply</button></form>` : ''}
+  ${inserts || fills || plan.documents.some((d) => d.action === 'link') ? `<form method="post" action="/admin/import-crexi-weekly/apply" class="form"><input type="hidden" name="token" value="${esc(token)}"><button>Apply</button></form>` : ''}
   <p><a href="/admin/import-crexi-weekly">Upload a different batch</a></p>`, { active: '' }));
 }));
 app.post('/admin/import-crexi-weekly/apply', wrap(async (req, res) => {
@@ -1031,10 +1150,176 @@ app.post('/admin/import-crexi-weekly/apply', wrap(async (req, res) => {
   const result = await Crexi.applyCrexi(db, held.plan);
   crexiPlans.delete(String(req.body.token || ''));
   res.send(layout('Crexi week imported', `<h1>Import applied</h1>
-  <p>${result.sales} sale comp${result.sales === 1 ? '' : 's'}, ${result.listings} listing${result.listings === 1 ? '' : 's'}, and ${result.documents} offering memorandum${result.documents === 1 ? '' : 's'} added. ${result.skipped} row${result.skipped === 1 ? '' : 's'} skipped.</p>
+  <p>${result.sales} sale comp${result.sales === 1 ? '' : 's'}, ${result.listings} listing${result.listings === 1 ? '' : 's'} (${result.forSale || 0} for sale, ${result.forLease || 0} for lease), and ${result.documents} offering memorandum${result.documents === 1 ? '' : 's'} added. ${result.salesFilled || 0} sale and ${result.listingsFilled || 0} listing record${(result.listingsFilled || 0) === 1 ? '' : 's'} filled (blanks only). ${result.skipped} row${result.skipped === 1 ? '' : 's'} skipped.</p>
   <p class="muted">Uploading this week again will not add a second copy.</p>
   <p><a href="/admin/import-crexi-weekly">Import another batch</a></p>`, { active: '' }));
 }));
+
+
+const crexiRecordPlans = new Map();
+const crexiRecordsUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
+app.get('/admin/import-crexi-records', (req, res) => {
+  res.send(layout('Import Crexi records', `<h1>Import Crexi property records</h1>
+  <p class="muted">Inserts new sale comps, or fills blank fields on an existing comp with the same address, city, state, and sale date. Existing values are never overwritten. Properties and owners are not created.</p>
+  <form method="post" action="/admin/import-crexi-records/preview" enctype="multipart/form-data" class="form">
+    <label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>
+    <button>Preview</button>
+  </form>`, { active: '' }));
+});
+app.post('/admin/import-crexi-records/preview', crexiRecordsUpload.single('file'), wrap(async (req, res) => {
+  if (!req.file) return res.status(400).send(layout('Import Crexi records', '<h1>Choose a CSV file</h1><p><a href="/admin/import-crexi-records">Back</a></p>'));
+  const rows = CrexiRecords.parseCsv(req.file.buffer.toString('utf8'));
+  const plan = await CrexiRecords.planImport(db, { rows });
+  const token = crypto.randomBytes(16).toString('hex');
+  crexiRecordPlans.set(token, { plan, expires: Date.now() + 30 * 60 * 1000 });
+  const c = plan.counts;
+  const fills = Object.entries(plan.fieldFills || {}).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${esc(k)} (${n})`).join(', ') || 'none';
+  const sample = plan.rows.filter((r) => r.action === 'update' || r.action === 'insert').slice(0, 8);
+  const skipN = plan.rows.filter((r) => r.action === 'skip' || r.action === 'ambiguous').length;
+  res.send(layout('Preview Crexi records', `<p class="crumbs"><a href="/admin/import-crexi-records">Import Crexi records</a> ›</p>
+  <h1>Preview</h1>
+  <p>${c.insert} new · ${c.update} fill blanks · ${c.skip} skipped (dup, nothing to add) · ${c.ambiguous} ambiguous (not applied)</p>
+  <p class="muted">Fields that would be filled: ${fills}. Unmapped columns (APN, county, property name, lease commencement/term/options, lease $/SF) are appended to notes. Cap rate is stored as a decimal. Existing values are not overwritten.</p>
+  ${sample.length ? `<table class="data"><thead><tr><th>Action</th><th>Line</th><th>Address</th><th>Match</th><th>Detail</th></tr></thead><tbody>
+  ${sample.map((r) => `<tr><td>${esc(r.action)}</td><td>${r.line}</td><td>${esc(r.address || '')}</td><td>${esc(r.matchHow || '')}${r.existingId ? ` · #${r.existingId}` : ''}</td><td>${esc((r.filledKeys || []).join(', ') || (r.propertyId ? 'property ' + r.propertyId : '') || r.reason || '')}</td></tr>`).join('')}
+  </tbody></table>` : ''}
+  ${c.ambiguous ? `<p>Ambiguous rows will be left untouched. ${c.ambiguous} row(s).</p>` : ''}
+  ${c.insert || c.update ? `<form method="post" action="/admin/import-crexi-records/apply" class="form"><input type="hidden" name="token" value="${esc(token)}"><button>Apply ${c.insert} insert${c.insert === 1 ? '' : 's'} and ${c.update} update${c.update === 1 ? '' : 's'}</button></form>` : '<p>Nothing to apply.</p>'}
+  <p><a href="/admin/import-crexi-records">Upload a different file</a></p>`, { active: '' }));
+}));
+app.post('/admin/import-crexi-records/apply', wrap(async (req, res) => {
+  const held = crexiRecordPlans.get(String(req.body.token || ''));
+  if (!held || held.expires < Date.now()) return res.status(400).send(layout('Import Crexi records', '<h1>Preview expired</h1><p><a href="/admin/import-crexi-records">Upload again</a></p>'));
+  const result = await CrexiRecords.applyImport(db, held.plan);
+  crexiRecordPlans.delete(String(req.body.token || ''));
+  res.send(layout('Crexi records imported', `<h1>Import applied</h1>
+  <p>${result.inserted} sale comp${result.inserted === 1 ? '' : 's'} added, ${result.updated} existing record${result.updated === 1 ? '' : 's'} filled (blanks only), ${result.skipped} skipped, ${result.failed} failed.</p>
+  <p class="muted">Uploading this file again will not overwrite existing values.</p>
+  <p><a href="/admin/import-crexi-records">Import another file</a> · <a href="/comps/sales">Sale comps</a></p>`, { active: '' }));
+}));
+
+
+const analystLeasePlans = new Map();
+const analystLeaseUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
+app.get('/admin/import-analyst-leases', (req, res) => {
+  res.send(layout('Import analyst leases', `<h1>Import analyst lease comps</h1>
+  <p class="muted">Preview first. New rows are inserted unverified. Existing leases at the same address + suite + city are filled in blanks only. Sale comps with rent derived from NOI are skipped. Properties and owners are never created.</p>
+  <form method="post" action="/admin/import-analyst-leases/preview" enctype="multipart/form-data" class="form">
+    <label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>
+    <button>Preview</button>
+  </form>`, { active: '' }));
+});
+app.post('/admin/import-analyst-leases/preview', analystLeaseUpload.single('file'), wrap(async (req, res) => {
+  if (!req.file) return res.status(400).send(layout('Import analyst leases', '<h1>Choose a CSV file</h1><p><a href="/admin/import-analyst-leases">Back</a></p>'));
+  const rows = AnalystLeases.parseCsv(req.file.buffer.toString('utf8'));
+  const plan = await AnalystLeases.planImport(db, { rows });
+  const token = crypto.randomBytes(16).toString('hex');
+  analystLeasePlans.set(token, { plan, expires: Date.now() + 30 * 60 * 1000 });
+  const c = plan.counts;
+  const sample = plan.rows;
+  res.send(layout('Preview analyst leases', `<p class="crumbs"><a href="/admin/import-analyst-leases">Import analyst leases</a> ›</p>
+  <h1>Preview</h1>
+  <p>${c.insert} new lease${c.insert === 1 ? '' : 's'}, ${c.update} existing lease${c.update === 1 ? '' : 's'} to fill (blanks only), ${c.skip} skipped.</p>
+  ${sample.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>Action</th><th>Line</th><th>Address</th><th>Rent $/SF</th><th>Detail</th></tr></thead><tbody>
+  ${sample.map((r) => `<tr><td>${esc(r.action)}</td><td>${r.line}</td><td>${esc(r.address || '')}${r.rec && r.rec.city ? ', ' + esc(r.rec.city) : ''}</td><td>${r.rec && r.rec.rent_psf != null ? esc(String(r.rec.rent_psf)) : ''}</td><td>${esc((r.filledKeys || []).join(', ') || (r.propertyId ? 'property #' + r.propertyId : '') || r.reason || '')}${r.existingId ? ` · #${r.existingId}` : ''}</td></tr>`).join('')}
+  </tbody></table></div>` : ''}
+  ${c.insert || c.update ? `<form method="post" action="/admin/import-analyst-leases/apply" class="form"><input type="hidden" name="token" value="${esc(token)}"><button>Apply ${c.insert} insert${c.insert === 1 ? '' : 's'} and ${c.update} update${c.update === 1 ? '' : 's'}</button></form>` : '<p>Nothing to apply.</p>'}
+  <p><a href="/admin/import-analyst-leases">Upload a different file</a></p>`, { active: '' }));
+}));
+app.post('/admin/import-analyst-leases/apply', wrap(async (req, res) => {
+  const held = analystLeasePlans.get(String(req.body.token || ''));
+  if (!held || held.expires < Date.now()) return res.status(400).send(layout('Import analyst leases', '<h1>Preview expired</h1><p><a href="/admin/import-analyst-leases">Upload again</a></p>'));
+  const result = await AnalystLeases.applyImport(db, held.plan);
+  analystLeasePlans.delete(String(req.body.token || ''));
+  res.send(layout('Analyst leases imported', `<h1>Import applied</h1>
+  <p>${result.inserted} lease comp${result.inserted === 1 ? '' : 's'} added, ${result.updated} existing record${result.updated === 1 ? '' : 's'} filled (blanks only), ${result.skipped} skipped, ${result.failed} failed.</p>
+  <p class="muted">Uploading this file again will not overwrite existing values.</p>
+  <p><a href="/admin/import-analyst-leases">Import another file</a> · <a href="/comps/leases">Lease comps</a></p>`, { active: '' }));
+}));
+
+const propertyOwnerPlans = new Map();
+const propertyOwnerUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } });
+app.get('/admin/import-property-owners', (req, res) => {
+  res.send(layout('Import properties', `<h1>Import properties and owners</h1>
+  <p class="muted">Preview first. At most two people per property (contact1, plus contact2 if filled). Property notes are only the tenant name(s). No emails. Ages only, never dates of birth. Phones with no contact name are labeled third-party or registered-agent and are not stored as owner phones. Existing properties are kept and filled in blanks only. Same person (normalized name plus a shared phone) is linked, not duplicated. Building SF may be blank.</p>
+  <form method="post" action="/admin/import-property-owners/preview" enctype="multipart/form-data" class="form">
+    <label>CSV file<input type="file" name="file" accept=".csv,text/csv" required></label>
+    <label><input type="checkbox" name="delta" value="1"> Contact delta: only fill blanks or update contacts on records from this import. Never add a third person. Rows with no person leave contacts as they are. Property notes are never overwritten.</label>
+    <button>Preview</button>
+  </form>`, { active: '' }));
+});
+app.post('/admin/import-property-owners/preview', propertyOwnerUpload.single('file'), wrap(async (req, res) => {
+  if (!req.file) return res.status(400).send(layout('Import properties', '<h1>Choose a CSV file</h1><p><a href="/admin/import-property-owners">Back</a></p>'));
+  const rows = PropertyOwnerImport.parseCsv(req.file.buffer.toString('utf8'));
+  const delta = req.body && String(req.body.delta || '') === '1';
+  const plan = await PropertyOwnerImport.planImport(db, { rows, delta });
+  const token = crypto.randomBytes(16).toString('hex');
+  propertyOwnerPlans.set(token, { plan, expires: Date.now() + 30 * 60 * 1000 });
+  const c = plan.counts;
+  res.send(layout('Preview property import', `<p class="crumbs"><a href="/admin/import-property-owners">Import properties</a> ›</p>
+  <h1>Preview</h1>
+  <p>${c.insert} new propert${c.insert === 1 ? 'y' : 'ies'}, ${c.update} existing record${c.update === 1 ? '' : 's'} to fill (blanks only), ${c.skip} skipped, ${c.ownersCreated} owner${c.ownersCreated === 1 ? '' : 's'} to create, ${c.ownersLinked} link${c.ownersLinked === 1 ? '' : 's'} to an existing owner.${c.contactsAdded || c.contactsUpdated || c.blanksFilled ? ` Contacts: ${c.contactsAdded} added, ${c.contactsUpdated} updated, ${c.blanksFilled} blank field${c.blanksFilled === 1 ? '' : 's'} filled.` : ''}</p>
+  ${plan.rows.length ? `<div class="tblwrap"><table class="tbl"><thead><tr><th>Action</th><th>Line</th><th>Address</th><th>Owners</th><th>Detail</th></tr></thead><tbody>
+  ${plan.rows.map((r) => `<tr><td>${esc(r.action || '')}</td><td>${r.line}</td><td>${esc((r.property && r.property.address) || r.raw && r.raw.address || '')}${r.existingId ? ` · #${r.existingId}` : ''}</td><td>${esc((r.ownerPlans || []).map((o) => `${o.action} ${o.name || o.entity || ''}`.trim()).join('; '))}</td><td>${esc(r.reason || '')}${r.flagDeceased ? ' · deceased flag on owner' : ''}${r.thirdParty ? ' · third-party phones kept off owner phone fields' : ''}${(r.ownerPlans||[]).filter((o)=>o.fields && o.fields.notes).map((o)=>' · owner marking on '+esc(o.name || o.entity || '')+': '+esc(o.fields.notes)).join('')}</td></tr>`).join('')}
+  </tbody></table></div>` : ''}
+  ${c.insert || c.update || c.ownersCreated || c.ownersLinked || c.contactsAdded || c.contactsUpdated ? `<form method="post" action="/admin/import-property-owners/apply" class="form"><input type="hidden" name="token" value="${esc(token)}"><button>Apply ${c.insert} insert${c.insert === 1 ? '' : 's'} and ${c.update} update${c.update === 1 ? '' : 's'}</button></form>` : '<p>Nothing to apply.</p>'}
+  <p><a href="/admin/import-property-owners">Upload a different file</a></p>`, { active: '' }));
+}));
+app.post('/admin/import-property-owners/apply', wrap(async (req, res) => {
+  const held = propertyOwnerPlans.get(String(req.body.token || ''));
+  if (!held || held.expires < Date.now()) return res.status(400).send(layout('Import properties', '<h1>Preview expired</h1><p><a href="/admin/import-property-owners">Upload again</a></p>'));
+  const result = await PropertyOwnerImport.applyImport(db, held.plan);
+  propertyOwnerPlans.delete(String(req.body.token || ''));
+  const idRange = result.ids.length ? `#${Math.min(...result.ids)}–#${Math.max(...result.ids)}` : 'none';
+  res.send(layout('Properties imported', `<h1>Import applied</h1>
+  <p>${result.inserted} new propert${result.inserted === 1 ? 'y' : 'ies'} (${esc(idRange)}), ${result.updated} existing record${result.updated === 1 ? '' : 's'} filled (blanks only), ${result.skipped} skipped, ${result.failed} failed.</p>
+  <p>${result.ownersCreated} owner${result.ownersCreated === 1 ? '' : 's'} created, ${result.ownersLinked} linked to an existing record, ${result.ownersFilled} existing owner${result.ownersFilled === 1 ? '' : 's'} filled (blanks only).${result.contactsAdded != null ? ` Delta contacts: ${result.contactsAdded} added, ${result.contactsUpdated} updated, ${result.blanksFilled} blank field${result.blanksFilled === 1 ? '' : 's'} filled.` : ''}${result.flaggedOwnerId ? ` Flagged owner: <a href="/owners/${result.flaggedOwnerId}">#${result.flaggedOwnerId} ${esc(result.flaggedOwnerName || '')}</a> (possibly deceased, FOREWARN).` : ''}</p>
+  <p class="muted">Uploading this file again will not overwrite existing values.</p>
+  <p><a href="/admin/import-property-owners">Import another file</a> · <a href="/properties">Properties</a></p>`, { active: '' }));
+}));
+
+const propertyDeletePlans = new Map();
+app.get('/admin/delete-properties', (req, res) => {
+  res.send(layout('Bulk delete properties', `<h1>Bulk delete properties</h1>
+  <p class="muted">Preview first. Only properties with building SF under 2,300 that have no calls or other contact, no lead, no documents, no same-person contact on another property, and no linked sale or lease comps will be deleted. Orphan owners are removed only when they have no remaining property and no activities. Sale comps, lease comps, buyers, and buyer needs are not changed.</p>
+  <form method="post" action="/admin/delete-properties/preview" class="form">
+    <label>Property IDs (comma, space, or line separated)<textarea name="ids" rows="12" required></textarea></label>
+    <button>Preview</button>
+  </form>`, { active: '' }));
+});
+app.post('/admin/delete-properties/preview', wrap(async (req, res) => {
+  const plan = await BulkDelete.planDelete(db, req.body.ids);
+  const token = crypto.randomBytes(16).toString('hex');
+  propertyDeletePlans.set(token, { plan, expires: Date.now() + 30 * 60 * 1000 });
+  const c = plan.counts;
+  const delRows = plan.rows.filter((r) => r.action === 'delete');
+  const skipRows = plan.rows.filter((r) => r.action === 'skip');
+  const ownerList = (plan.owners.delete || []).map((o) => esc((o.name || o.entity || ('#' + o.id)))).join(', ');
+  res.send(layout('Preview property deletions', `<p class="crumbs"><a href="/admin/delete-properties">Bulk delete properties</a> ›</p>
+  <h1>Preview</h1>
+  <p>Delete <b>${c.delete}</b> propert${c.delete === 1 ? 'y' : 'ies'} and <b>${c.ownersDelete}</b> orphan owner${c.ownersDelete === 1 ? '' : 's'}. Skip ${c.skip} of ${c.requested} id${c.requested === 1 ? '' : 's'}.</p>
+  ${delRows.length ? `<h2>Will delete</h2><div class="tblwrap"><table class="tbl"><thead><tr><th>ID</th><th>Address</th><th>SF</th></tr></thead><tbody>
+  ${delRows.map((r) => `<tr><td>${r.id}</td><td>${esc(r.address || '')}${r.city ? ', ' + esc(r.city) : ''} ${esc(r.state || '')}</td><td>${r.rba ?? ''}</td></tr>`).join('')}
+  </tbody></table></div>` : ''}
+  ${plan.owners.delete.length ? `<p class="muted">Orphan owners to delete (${plan.owners.delete.length}): ${ownerList || '—'}</p>` : ''}
+  ${skipRows.length ? `<h2>Will keep</h2><div class="tblwrap"><table class="tbl"><thead><tr><th>ID</th><th>Address</th><th>Reason</th></tr></thead><tbody>
+  ${skipRows.map((r) => `<tr><td>${r.id || ''}</td><td>${esc(r.address || '')}</td><td>${esc(r.reason || '')}</td></tr>`).join('')}
+  </tbody></table></div>` : ''}
+  ${c.delete ? `<form method="post" action="/admin/delete-properties/apply" class="form" onsubmit="return confirm('Delete ${c.delete} propert${c.delete === 1 ? 'y' : 'ies'} and ${c.ownersDelete} orphan owner${c.ownersDelete === 1 ? '' : 's'}? This cannot be undone.');"><input type="hidden" name="token" value="${esc(token)}"><button class="danger">Apply deletion</button></form>` : '<p>Nothing to delete.</p>'}
+  <p><a href="/admin/delete-properties">Start over</a></p>`, { active: '' }));
+}));
+app.post('/admin/delete-properties/apply', wrap(async (req, res) => {
+  const held = propertyDeletePlans.get(String(req.body.token || ''));
+  if (!held || held.expires < Date.now()) return res.status(400).send(layout('Bulk delete properties', '<h1>Preview expired</h1><p><a href="/admin/delete-properties">Start over</a></p>'));
+  const result = await BulkDelete.applyDelete(db, held.plan);
+  propertyDeletePlans.delete(String(req.body.token || ''));
+  res.send(layout('Properties deleted', `<h1>Deletion applied</h1>
+  <p>${result.deletedProperties} propert${result.deletedProperties === 1 ? 'y' : 'ies'} deleted, ${result.deletedOwners} orphan owner${result.deletedOwners === 1 ? '' : 's'} deleted, ${result.skipped} skipped, ${result.failed} failed.</p>
+  <p class="muted">Sale comps, lease comps, buyers, and buyer needs were not modified.</p>
+  <p><a href="/admin/delete-properties">Delete another batch</a> · <a href="/properties">Properties</a></p>`, { active: '' }));
+}));
+
+
 
 app.use((err, req, res, next) => { console.error(err); res.status(500).send(layout('Error', `<h1>Something went wrong</h1><p class="muted">${esc(err.message)}</p>`)); });
 
